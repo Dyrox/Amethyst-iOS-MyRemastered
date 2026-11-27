@@ -89,6 +89,14 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
 }
 
 + (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
+    return [self sendKeyEvent:key down:isDown keyEvents:YES];
+}
+
++ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown keyEvents:(BOOL)sendKeyEvents {
+    return [self sendKeyEvent:key down:isDown keyEvents:sendKeyEvents chars:YES];
+}
+
++ (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown keyEvents:(BOOL)sendKeyEvents chars:(BOOL)sendChars {
     char modifiers = 0;
 
     // convert UIKey's modifiers to GLFW
@@ -113,7 +121,7 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
     int keycode = hidUsage <= UIKeyboardHIDUsageKeyboardRightGUI
         ? keycodeTable[hidUsage]
         : 0;
-    if (keycode != 0) {
+    if (keycode != 0 && sendKeyEvents) {
         // issue #27 修复（参照 FCL commit 08c0716）：
         // MC 1.21.9+ 不再仅依赖 key 回调中的 mods 参数，而是通过
         // InputConstants.isKeyDown() 查询 modifier 状态，该状态由 MC 自己
@@ -154,12 +162,12 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
         // 即便某些版本 MC 不使用 setModifiers，调用也是安全的（旧版本无此方法
         // 会直接 no-op）。这能确保物理键盘的 Shift/Ctrl/Alt 在游戏内生效。
         CallbackBridge_queueModifierSync(modifiers);
-    } else {
+    } else if (keycode == 0) {
         NSLog(@"KeyboardInput: Unhandled key %lu", (unsigned long)key.keyCode);
     }
 
     // key.characters.length < 11: skip sending characters if the string starts with UIKeyInput
-    if (isDown && key.characters.length < 11) {
+    if (sendChars && isDown && key.characters.length < 11) {
         for (int i = 0; i < key.characters.length; i++) {
             int keychar = [key.characters characterAtIndex:i];
             CallbackBridge_nativeSendCharMods(keychar, modifiers);

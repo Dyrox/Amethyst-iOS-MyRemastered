@@ -41,7 +41,8 @@ typedef NS_ENUM(NSInteger, AppleGPUGeneration) {
     AppleGPUGenerationM1  = 101,
     AppleGPUGenerationM2  = 102,
     AppleGPUGenerationM3  = 103,
-    AppleGPUGenerationM4  = 104
+    AppleGPUGenerationM4  = 104,
+    AppleGPUGenerationM5  = 105
 };
 
 @interface ZinkConfig : NSObject

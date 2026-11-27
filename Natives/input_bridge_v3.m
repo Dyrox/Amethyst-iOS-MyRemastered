@@ -26,6 +26,7 @@
 #include "utils.h"
 
 #include "JavaLauncher.h"
+#include "input/ame_key_dedupe.h"   // AME_LAUNCHER_KEYBOARD_ID
 
 // SDL3 event injection via dlsym — used when GLFW callbacks are NULL (MC 26.3)
 // Only SDL_PushEvent and SDL_GetWindowID are exported from libSDL3.dylib.
@@ -140,6 +141,45 @@ static void *g_sdlWindow = NULL;  // The real SDL3 window pointer
 //   的取证日志判断“下游 SDL 通道是否就绪”。只读、无副作用。
 void *CallbackBridge_sdlWindowPtr(void) { return g_sdlWindow; }
 
+// —— [KB-GATE] 硬件键盘归属（MC 26.3 / SDL3）——
+// MC 26.3 走 SDL3：GLFW 回调从未注册，键盘事件走 Path B（pushSDLKeyboardEvent）。
+// 与 CallbackBridge_nativeSendKey 的 Path B 判定完全一致。
+BOOL CallbackBridge_isSDLInputPath(void) {
+    return GLFW_invoke_Key == NULL && g_sdlWindow != NULL;
+}
+
+// SDL 3.4 有 GCKeyboard 时自己把每个硬件键送进事件队列（SDL_uikitevents.m
+// keyChangedHandler），SDL_uikitview 也正是用 !SDL_HasKeyboard() 决定要不要从
+// UIPress 造按键。启动器镜像同一判定：为真时绝不再经 KeyboardInput 补发。
+// 6.0.2-6.0.5 改用「视图树里找 SDL_uikitview」，而那个查找把 JVM 启动期（libSDL3
+// 尚未加载）的失败结果 dispatch_once 缓存了一整局 -> 每个键 MC 都收到两份。
+BOOL CallbackBridge_sdlOwnsHardwareKeyboard(void) {
+    if (!CallbackBridge_isSDLInputPath()) return NO;
+    static bool (*hasKeyboard)(void) = NULL;
+    if (hasKeyboard == NULL) hasKeyboard = (bool (*)(void))dlsym(RTLD_DEFAULT, "SDL_HasKeyboard"); // 不缓存失败
+    return hasKeyboard != NULL && hasKeyboard();
+}
+
+BOOL CallbackBridge_sdlTextInputActive(void) {
+    if (!CallbackBridge_isSDLInputPath()) return NO;
+    static bool (*textInputActive)(void *) = NULL;
+    if (textInputActive == NULL) textInputActive = (bool (*)(void *))dlsym(RTLD_DEFAULT, "SDL_TextInputActive");
+    return textInputActive != NULL && textInputActive(g_sdlWindow);
+}
+
+// 硬件键盘断开时按着的键：GCKeyboard 不再送 UP，SDL_RemoveKeyboard 也不复位
+// keystate -> MC 里一直按着（例如一直往前走）。SDL_ResetKeyboard 为每个按下的
+// scancode 补发 KEY_UP。
+void CallbackBridge_sdlResetKeyboard(void) {
+    if (!CallbackBridge_isSDLInputPath()) return;
+    static void (*resetKeyboard)(void) = NULL;
+    if (resetKeyboard == NULL) resetKeyboard = (void (*)(void))dlsym(RTLD_DEFAULT, "SDL_ResetKeyboard");
+    if (resetKeyboard != NULL) {
+        resetKeyboard();
+        NSLog(@"[KB-GATE] hardware keyboard disconnected -> SDL_ResetKeyboard (release held keys)");
+    }
+}
+
 static void initSDLEventFuncs(void) {
     static BOOL inited = NO;
     if (inited) return;
@@ -173,34 +213,37 @@ static SDL3_WindowID getSDLWindowID(void) {
 // Push a mouse motion event into SDL's event queue
 static void pushSDLMouseMotion(float x, float y, float xrel, float yrel) {
     if (!pSDL_PushEvent || !g_sdlWindow) return;
-    SDL3_MouseMotionEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL3_EVENT_MOUSE_MOTION;
-    ev.windowID = getSDLWindowID();
-    ev.which = 0;
-    ev.state = 0;
-    ev.x = x;
-    ev.y = y;
-    ev.xrel = xrel;
-    ev.yrel = yrel;
-    pSDL_PushEvent((void*)&ev);
+    // SDL_PushEvent 拷贝整个 128 字节的 SDL_Event：用联合体承载，免得越界读栈。
+    SDL3_Event evu;
+    memset(&evu, 0, sizeof(evu));
+    SDL3_MouseMotionEvent *ev = (SDL3_MouseMotionEvent *)&evu;
+    ev->type = SDL3_EVENT_MOUSE_MOTION;
+    ev->windowID = getSDLWindowID();
+    ev->which = 0;
+    ev->state = 0;
+    ev->x = x;
+    ev->y = y;
+    ev->xrel = xrel;
+    ev->yrel = yrel;
+    pSDL_PushEvent((void *)&evu);
 }
 
 // Push a mouse button event into SDL's event queue
 // sdlButton: 1=left, 2=middle, 3=right (SDL convention)
 static void pushSDLMouseButton(uint8_t sdlButton, bool down, float x, float y) {
     if (!pSDL_PushEvent || !g_sdlWindow) return;
-    SDL3_MouseButtonEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = down ? SDL3_EVENT_MOUSE_BUTTON_DOWN : SDL3_EVENT_MOUSE_BUTTON_UP;
-    ev.windowID = getSDLWindowID();
-    ev.which = 0;
-    ev.button = sdlButton;
-    ev.down = down;
-    ev.clicks = 1;
-    ev.x = x;
-    ev.y = y;
-    pSDL_PushEvent((void*)&ev);
+    SDL3_Event evu;
+    memset(&evu, 0, sizeof(evu));
+    SDL3_MouseButtonEvent *ev = (SDL3_MouseButtonEvent *)&evu;
+    ev->type = down ? SDL3_EVENT_MOUSE_BUTTON_DOWN : SDL3_EVENT_MOUSE_BUTTON_UP;
+    ev->windowID = getSDLWindowID();
+    ev->which = 0;
+    ev->button = sdlButton;
+    ev->down = down;
+    ev->clicks = 1;
+    ev->x = x;
+    ev->y = y;
+    pSDL_PushEvent((void *)&evu);
 }
 
 // Task 53（输入修复）：SDL3 键事件的 key 字段（SDL_Keycode）。MC/RenderPearl
@@ -236,17 +279,20 @@ static uint32_t ame53_keycode_from_scancode(SDL3_Scancode sc) {
 // Push a keyboard event into SDL's event queue
 static void pushSDLKeyboardEvent(SDL3_Scancode scancode, bool down) {
     if (!pSDL_PushEvent || !g_sdlWindow) return;
-    SDL3_KeyboardEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = down ? SDL3_EVENT_KEY_DOWN : SDL3_EVENT_KEY_UP;
-    ev.windowID = getSDLWindowID();
-    ev.which = 0;
-    ev.scancode = scancode;
-    ev.key = ame53_keycode_from_scancode(scancode);   // Task53: 补 key sym
-    ev.mod = 0;
-    ev.down = down;
-    ev.repeat = false;
-    pSDL_PushEvent((void*)&ev);
+    SDL3_Event evu;
+    memset(&evu, 0, sizeof(evu));
+    SDL3_KeyboardEvent *ev = (SDL3_KeyboardEvent *)&evu;
+    ev->type = down ? SDL3_EVENT_KEY_DOWN : SDL3_EVENT_KEY_UP;
+    ev->windowID = getSDLWindowID();
+    // 启动器自己推的键（屏幕按键/TrackedTextField/硬件键盘兜底）打上 'AME1' 标记：
+    // MC 不读 which；sdl3_hook 的 [KB-DEDUP] 据此放行、诊断日志据此区分来源。
+    ev->which = AME_LAUNCHER_KEYBOARD_ID;
+    ev->scancode = scancode;
+    ev->key = ame53_keycode_from_scancode(scancode);   // Task53: 补 key sym
+    ev->mod = 0;
+    ev->down = down;
+    ev->repeat = false;
+    pSDL_PushEvent((void *)&evu);
 }
 
 // ============================================================================
@@ -269,6 +315,13 @@ static uint32_t ame82_textRingIdx = 0;
 // UTF-16 代理对合并状态：TrackedTextField.sendText 按 UTF-16 码元逐个发送，
 // emoji 等增补平面字符会拆成 high/low 两个码元，先记 high 再与 low 合并。
 static uint32_t ame82_pendingHighSurrogate = 0;
+
+// [KB-TEXT-DEDUP] sdl3_hook 用：这条 TEXT_INPUT 的文字是不是启动器推的（指针落在环形槽内）。
+BOOL CallbackBridge_isLauncherTextPtr(const void *p) {
+    const char *base = (const char *)ame82_textRing;
+    const char *c = (const char *)p;
+    return c >= base && c < base + sizeof(ame82_textRing);
+}
 
 static int ame82_utf8_encode(uint32_t cp, char out[8]) {
     if (cp < 0x80) {
@@ -464,19 +517,20 @@ BOOL CallbackBridge_buttonKeySynthesizeText(int key) {
 // Push a mouse wheel event into SDL's event queue
 static void pushSDLMouseWheel(float x, float y) {
     if (!pSDL_PushEvent || !g_sdlWindow) return;
-    SDL3_MouseWheelEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL3_EVENT_MOUSE_WHEEL;
-    ev.windowID = getSDLWindowID();
-    ev.which = 0;
-    ev.x = x;
-    ev.y = y;
-    ev.direction = 0;
-    ev.mouse_x = cursorX;
-    ev.mouse_y = cursorY;
-    ev.integer_x = (int32_t)x;
-    ev.integer_y = (int32_t)y;
-    pSDL_PushEvent((void*)&ev);
+    SDL3_Event evu;
+    memset(&evu, 0, sizeof(evu));
+    SDL3_MouseWheelEvent *ev = (SDL3_MouseWheelEvent *)&evu;
+    ev->type = SDL3_EVENT_MOUSE_WHEEL;
+    ev->windowID = getSDLWindowID();
+    ev->which = 0;
+    ev->x = x;
+    ev->y = y;
+    ev->direction = 0;
+    ev->mouse_x = cursorX;
+    ev->mouse_y = cursorY;
+    ev->integer_x = (int32_t)x;
+    ev->integer_y = (int32_t)y;
+    pSDL_PushEvent((void *)&evu);
 }
 
 // GLFW keycode → SDL_Scancode conversion
@@ -1422,9 +1476,22 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorEnter(
 // 注意这里可能在任意线程被调用（渲染线程 / UI 主线程），因此 JNI 调用必须
 // 获取本线程自己的 JNIEnv，不能复用 runtimeJNIEnvPtr。
 // ============================================================================
+// [GRAB-SYNC] 一旦 SDL_SetWindowRelativeMouseMode 的 hook 生效过，轮询就退役：
+// 轮询在主线程「先读 SDL 标志、再写 isGrabbing」，与 MC 线程的 hook 交错时会把旧值
+// 写回去（latestlog 13: 单次 Esc / 返回游戏后出现 source=poll 的 0/1 反复翻转，
+// 启动器以为没抓取而 MC 已抓取 -> 光标浮着、视角不动）。hook 从未触发时（MC 改用
+// 别的接口）轮询照旧兜底。
+static atomic_bool g_ameGrabHookSeen = false;
+
 void CallbackBridge_syncGrabStateFromSDL(BOOL relMode, const char *source) {
     static BOOL lastRelMode = NO;
     static BOOL haveLast = NO;
+
+    if (source != NULL && strcmp(source, "SetWindowRelativeMouseMode") == 0) {
+        if (!atomic_exchange(&g_ameGrabHookSeen, true)) {
+            NSLog(@"[GRAB-SYNC] SetWindowRelativeMouseMode hook is live -> cursor-pos polling retired");
+        }
+    }
 
     if (haveLast && relMode == lastRelMode) return;
     haveLast = YES;
@@ -1545,7 +1612,7 @@ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
             cursorFuncsInited = YES;
             NSLog(@"[InputDiag] SDL_GetWindowRelativeMouseMode resolved: %p", (void *)getRelMode);
         }
-        if (getRelMode) {
+        if (getRelMode && !atomic_load(&g_ameGrabHookSeen)) {
             CallbackBridge_syncGrabStateFromSDL(getRelMode(g_sdlWindow), "poll");
         }
     }
@@ -1815,6 +1882,10 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_GLFW_nglfwSetShowingWindow(JNIEnv* en
 }
 
 void CallbackBridge_pauseGameIfNeed() {
+    // MC 26.3（SDL3）失焦时自己暂停（Minecraft.pauseIfInactive，pauseOnLostFocus 默认开，
+    // 日志 "Saving and pausing game..."）。这里再补一个 Esc，若 MC 已经打开了暂停界面，
+    // 这个 Esc 会把它关掉 -> 回到游戏时既没暂停也没抓鼠标（与双 Esc 同一类问题）。
+    if (CallbackBridge_isSDLInputPath()) return;
     if (isGrabbing) {
         CallbackBridge_nativeSendKey(GLFW_KEY_ESCAPE, 0, 1, 0);
         CallbackBridge_nativeSendKey(GLFW_KEY_ESCAPE, 0, 0, 0);

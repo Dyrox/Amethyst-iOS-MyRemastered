@@ -33,6 +33,7 @@
 #include "shader_cap_probe.h"   // ★ [SHADER-CAP] GL 能力探测/诚实上报/入口映射
 extern CALayer *Amethyst_SDL3RenderLayer(void);
 static void ame_applyLauncherResolutionToSDLLayer(void);
+static void ame_hardenSDLTextFieldClass(void);   // [KB-TEXTIN]，定义见「文本输入主线程化」
 
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -43,6 +44,9 @@ static void ame_applyLauncherResolutionToSDLLayer(void);
 #include <string.h>
 #include <strings.h>   // strcasecmp
 #include <sys/types.h>
+#include <os/lock.h>
+#import <objc/runtime.h>
+#include "input/ame_key_dedupe.h"   // [KB-DEDUP] SDL 3.4.0 double Backspace / Esc / Return
 
 #pragma mark - SDL3 常量（与 SDL_video.h 对齐，避免依赖 SDL 头文件）
 
@@ -114,8 +118,11 @@ typedef void *(*ame_fn_SDL_GetWindowFromID)(uint32_t id);
 
 // 文本输入：必须在主线程调用（见 ame_SDL_StartTextInputWithProperties 处的说明）
 typedef bool (*ame_fn_SDL_StartTextInput)(void *window);
-typedef bool (*ame_fn_SDL_StartTextInputWithProperties)(void *window,
-                                                        unsigned long long props);
+// SDL_PropertiesID is Uint32 (SDL_properties.h), not 64-bit.
+typedef bool (*ame_fn_SDL_StartTextInputWithProperties)(void *window, uint32_t props);
+typedef uint32_t (*ame_fn_SDL_CreateProperties)(void);
+typedef bool (*ame_fn_SDL_CopyProperties)(uint32_t src, uint32_t dst);
+typedef void (*ame_fn_SDL_DestroyProperties)(uint32_t props);
 typedef bool (*ame_fn_SDL_StopTextInput)(void *window);
 typedef bool (*ame_fn_SDL_SetTextInputArea)(void *window, const void *rect, int cursor);
 
@@ -1240,6 +1247,138 @@ static void ame_noteDroppedMinimized(void) {
     }
 }
 
+// —— [KB-TEXT-DEDUP] 一次按键的文字只交给 MC 一份（兜底） ——
+//
+// 6.0.6 起源头已收敛：SDL3 持有硬件键盘时（SDL_HasKeyboard），SurfaceViewController
+// 不再经 KeyboardInput 补发任何按键/字符，聊天文字只来自 SDL 自己的隐藏 UITextField。
+// 这里只兜底「两个不同生产者在 8 ms 内送来同一段文字」：
+//   * 启动器：pushSDLTextInput，text 指针落在 ame82_textRing 内；
+//   * SDL：SDL_SendKeyboardText。
+// 6.0.5 的规则只看「文字相同」，会把 TrackedTextField 逐码元连发的 "ll"/"谢谢"
+// 吞掉一半；现在同一生产者的连续相同文字一律放行。比较对 ASCII 忽略大小写：
+// 6.0.5 的 "qQ" 就是启动器 "q" + SDL 文本框自动大写的 "Q"。
+#define AME_SDL_EVENT_TEXT_INPUT 0x303u
+#define AME_TEXT_DEDUP_WINDOW_NS 8000000ull
+
+typedef struct {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;   // ns
+    uint32_t windowID;
+    const char *text;
+} ame_SDLTextInputEvent;   // SDL 3.4 SDL_TextInputEvent 布局
+
+static bool ame_eventIsDuplicateTextInput(const void *event) {
+    if (event == NULL || *(const uint32_t *)event != AME_SDL_EVENT_TEXT_INPUT) return false;
+    const ame_SDLTextInputEvent *te = (const ame_SDLTextInputEvent *)event;
+    static char s_lastText[64];
+    static uint64_t s_lastTs = 0;
+    static bool s_lastFromLauncher = false;
+    static unsigned long s_seen = 0, s_dropped = 0;
+    const char *text = te->text != NULL ? te->text : "";
+    const bool fromLauncher = te->text != NULL && CallbackBridge_isLauncherTextPtr(te->text);
+    uint64_t d = te->timestamp > s_lastTs ? te->timestamp - s_lastTs : s_lastTs - te->timestamp;
+    bool dup = s_lastTs != 0 && fromLauncher != s_lastFromLauncher &&
+               d <= AME_TEXT_DEDUP_WINDOW_NS &&
+               strncasecmp(text, s_lastText, sizeof(s_lastText)) == 0;
+    s_seen++;
+    if (dup) {
+        s_dropped++;
+    } else {
+        strlcpy(s_lastText, text, sizeof(s_lastText));
+        s_lastTs = te->timestamp;
+        s_lastFromLauncher = fromLauncher;
+    }
+    if (s_seen <= 30 || s_seen % 100 == 0 || dup) {
+        NSLog(@"[KB-TEXT] MC text input #%lu \"%s\" src=%s ts=%llu %s (dropped so far %lu)",
+              s_seen, text, fromLauncher ? "launcher" : "SDL", (unsigned long long)te->timestamp,
+              dup ? "DUPLICATE from other producer -> dropped" : "delivered", s_dropped);
+    }
+    return dup;
+}
+
+typedef struct {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint32_t windowID;
+    uint32_t which;
+    uint32_t scancode;
+    uint32_t key;
+    uint16_t mod;
+    uint16_t raw;
+    bool down;
+    bool repeat;
+} ame_SDLKeyboardEvent;   // SDL 3.4 SDL_KeyboardEvent 布局
+
+static const char *ame_keyWhichName(uint32_t which) {
+    if (which == AME_LAUNCHER_KEYBOARD_ID) return "launcher";
+    if (which == 0) return "SDL-global(textfield/keycmd)";
+    return "GCKeyboard";
+}
+
+// [KB-DEDUP] SDL 3.4.0 在聊天框里把同一次物理按键送两份 KEY_DOWN（见 ame_key_dedupe.h）：
+// Backspace = GCKeyboard + 隐藏 UITextField 的 diff 退格（上游 3.4.6 才修），
+// Esc/Return = GCKeyboard + UIKeyCommand 自动释放键。MC 每个 KEY_DOWN 删一个字
+// / 切一次界面，于是「一下删两个」「Esc 关聊天又开暂停」。只在 MC 线程调用。
+static ame_key_dedupe_state s_ameKeyDedupe;
+
+static bool ame_eventIsDuplicateKeyDown(const void *event) {
+    uint32_t t = *(const uint32_t *)event;
+    if (t != 0x300u && t != 0x301u) return false;      // SDL_EVENT_KEY_DOWN / KEY_UP
+    const ame_SDLKeyboardEvent *ke = (const ame_SDLKeyboardEvent *)event;
+    ame_key_dedupe_result r = ame_key_dedupe_check(&s_ameKeyDedupe, t == 0x300u, ke->which,
+                                                   ke->scancode, ke->timestamp);
+    if (r.drop) {
+        static unsigned long s_n = 0;
+        if (++s_n <= 60 || s_n % 50 == 0) {
+            NSLog(@"[KB-DEDUP] #%lu dropped duplicate KEY_DOWN sc=%u which=%u(%s) repeat=%d: "
+                  @"same key already delivered from which=%u(%s) %.1f ms apart",
+                  s_n, ke->scancode, ke->which, ame_keyWhichName(ke->which), (int)ke->repeat,
+                  r.prevWhich, ame_keyWhichName(r.prevWhich), (double)r.deltaNs / 1e6);
+        }
+    }
+    return r.drop;
+}
+
+// [KB-ESC]/[KB-BS] 诊断：MC 实际收到（过滤之后）的每一次 Escape / Backspace。
+// which：GCKeyboard id = SDL 自己的硬件键盘通道；0 = SDL 文本框/按键命令；
+// 0x414D4531 = 启动器 SDL_PushEvent（屏幕按键）。
+static void ame_logDeliveredKey(const void *event) {
+    if (event == NULL) return;
+    uint32_t t = *(const uint32_t *)event;
+    if (t != 0x300u && t != 0x301u) return;
+    const ame_SDLKeyboardEvent *ke = (const ame_SDLKeyboardEvent *)event;
+    if (ke->scancode == 41u) {                          // SDL_SCANCODE_ESCAPE
+        static unsigned long s_n = 0;
+        if (++s_n <= 40 || s_n % 20 == 0) {
+            NSLog(@"[KB-ESC] MC got Escape %s #%lu repeat=%d which=%u(%s) windowID=%u ts=%llu",
+                  ke->down ? "DOWN" : "UP", s_n, (int)ke->repeat, ke->which,
+                  ame_keyWhichName(ke->which), ke->windowID, (unsigned long long)ke->timestamp);
+        }
+    } else if (ke->scancode == 42u) {                   // SDL_SCANCODE_BACKSPACE
+        static unsigned long s_n = 0;
+        if (++s_n <= 40 || s_n % 50 == 0) {
+            NSLog(@"[KB-BS] MC got Backspace %s #%lu repeat=%d which=%u(%s) windowID=%u",
+                  ke->down ? "DOWN" : "UP", s_n, (int)ke->repeat, ke->which,
+                  ame_keyWhichName(ke->which), ke->windowID);
+        }
+    }
+}
+
+// 事件出口统一过滤：MINIMIZED（Task 56）+ 重复文字（KB-TEXT-DEDUP）+ 重复按键（KB-DEDUP）。
+// 只能在「真正取走事件」的位置调用（PEEK 后同一事件还会再被取一次）。
+static bool ame_shouldDropEvent(const void *event) {
+    if (ame_eventIsWindowMinimized(event)) {
+        ame_noteDroppedMinimized();
+        return true;
+    }
+    if (ame_eventIsDuplicateTextInput(event)) return true;
+    if (ame_eventIsDuplicateKeyDown(event)) return true;
+    ame_logDeliveredKey(event);
+    return false;
+}
+
 /// 对 MC 撒一个无害的谎：窗口永不 minimized。
 /// 真正的后台切换由 SDL_APP_WILL_ENTER_BACKGROUND 等事件表达，语义完整。
 static unsigned int ame_SDL_GetWindowFlags(void *window) {
@@ -1406,14 +1545,13 @@ static bool ame_SDL_PollEvent(void *event) {
     }
     // Vulkan 路径的分辨率同步（幂等，命中一次后自锁）。
     ame_applyLauncherResolutionToSDLLayer();
+    // [KB-TEXTIN] libSDL3 已加载：尽早改写 SDLUITextField（一次性，命中后只剩一次原子读）。
+    ame_hardenSDLTextFieldClass();
     // Task 56：丢弃 MINIMIZED 后取下一条（单事件出口，循环即可）。
     for (;;) {
         bool got = (ame_real_PollEvent != NULL) ? ame_real_PollEvent(event) : false;
         if (!got) return false;
-        if (ame_eventIsWindowMinimized(event)) {
-            ame_noteDroppedMinimized();
-            continue;
-        }
+        if (ame_shouldDropEvent(event)) continue;
         ame_rewriteWindowSizeEvent(event);
         return true;
     }
@@ -1427,10 +1565,7 @@ static bool ame_SDL_WaitEvent(void *event) {
     for (;;) {
         bool got = (ame_real_WaitEvent != NULL) ? ame_real_WaitEvent(event) : false;
         if (!got) return false;
-        if (ame_eventIsWindowMinimized(event)) {
-            ame_noteDroppedMinimized();
-            continue;
-        }
+        if (ame_shouldDropEvent(event)) continue;
         ame_rewriteWindowSizeEvent(event);
         return true;
     }
@@ -1445,10 +1580,7 @@ static bool ame_SDL_WaitEventTimeout(void *event, int32_t timeoutMS) {
         bool got = (ame_real_WaitEventTimeout != NULL)
                        ? ame_real_WaitEventTimeout(event, timeoutMS) : false;
         if (!got) return false;
-        if (ame_eventIsWindowMinimized(event)) {
-            ame_noteDroppedMinimized();
-            continue;
-        }
+        if (ame_shouldDropEvent(event)) continue;
         ame_rewriteWindowSizeEvent(event);
         return true;
     }
@@ -1474,6 +1606,11 @@ static int ame_SDL_PeepEvents(void *events, int numevents, int action,
                 ame_noteDroppedMinimized();
                 continue;
             }
+            // 文字/按键去重只在真正取走事件时做（SDL_GETEVENT=2）：PEEK 后同一事件还会再被
+            // 取一次，在那时判重会把它当成自己的重复丢掉。
+            if (action == 2 && ame_eventIsDuplicateTextInput(e)) continue;
+            if (action == 2 && ame_eventIsDuplicateKeyDown(e)) continue;
+            if (action == 2) ame_logDeliveredKey(e);
             if (keep != i) memmove(base + (size_t)keep * 128, e, 128);
             ame_rewriteWindowSizeEvent(base + (size_t)keep * 128);
             keep++;
@@ -1492,10 +1629,7 @@ static bool ame_SDL_WaitEventTimeoutNS(void *event, int64_t timeoutNS) {
         bool got = (ame_real_WaitEventTimeoutNS != NULL)
                        ? ame_real_WaitEventTimeoutNS(event, timeoutNS) : false;
         if (!got) return false;
-        if (ame_eventIsWindowMinimized(event)) {
-            ame_noteDroppedMinimized();
-            continue;
-        }
+        if (ame_shouldDropEvent(event)) continue;
         ame_rewriteWindowSizeEvent(event);
         return true;
     }
@@ -1564,18 +1698,121 @@ static bool ame_dispatchTextInputToMain(void (^work)(void)) {
     return true;
 }
 
+// —— [KB-TEXTIN] SDL 隐藏文本框：关掉自动大写 / 自动更正 / 预测 ——
+//
+// MC 26.3 打开聊天栏调用的是不带属性的 SDL_StartTextInput，SDL 3.4 的默认值是
+// 句首大写 + 自动更正 + 拼写检查（SDL_video.c / setTextFieldProperties）：硬件键盘
+// 打出的首字母被 UITextField 自动改成大写（6.0.5 的 "qQ" 里的 "Q"），命令可能被
+// "纠正"，屏幕底部还会冒出 QuickType 预测条。libSDL3 自己内部还会直接调用
+// SDL_StartTextInput（keyboardWillShow 的中断隐藏分支、textFieldTextDidChange 的
+// 临时开启），这些 bl 调用绕过 dlsym hook，只在 hook 里传属性挡不住。
+//
+// 做法：改写 -[SDLUITextField becomeFirstResponder]，在真正成为 first responder
+// （键盘会话按此刻的特征建立）之前用公开 setter 把特征强制成 None/No。SDL 每次改
+// 特征（setTextFieldProperties）都会把文本框移除再加回、然后重新 becomeFirstResponder，
+// 所以所有路径都会经过这里；也不会额外触发键盘显隐，没有循环风险。
+// 注意：不能改写特征的 getter/setter —— UITextField 并不实现它们，而是转发给内部的
+// UITextInputTraits 对象，class_getInstanceMethod 拿不到（iPad 模拟器实测）。
+static __weak UITextField *ame_sdlTextField = nil;
+static atomic_bool ame_sdlTextFieldHardened = false;
+static IMP ame_tfOrig_becomeFR = NULL;
+
+static void ame_forceGameTextTraits(UITextField *tf) {
+    tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    tf.spellCheckingType = UITextSpellCheckingTypeNo;
+    // 智能引号/破折号会把命令里的 " 和 -- 换成排版符号。
+    tf.smartQuotesType = UITextSmartQuotesTypeNo;
+    tf.smartDashesType = UITextSmartDashesTypeNo;
+    tf.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    if (@available(iOS 17.0, *)) {
+        tf.inlinePredictionType = UITextInlinePredictionTypeNo;
+    }
+#if !TARGET_OS_TV
+    // 硬件键盘下 iPad 底部的快捷栏（撤销/重做/粘贴按钮组）。
+    UITextInputAssistantItem *item = tf.inputAssistantItem;
+    item.leadingBarButtonGroups = @[];
+    item.trailingBarButtonGroups = @[];
+#endif
+}
+
+static BOOL ame_tf_becomeFirstResponder(id self, SEL _cmd) {
+    UITextField *tf = (UITextField *)self;
+    ame_sdlTextField = tf;
+    ame_forceGameTextTraits(tf);
+    BOOL r = ((BOOL (*)(id, SEL))ame_tfOrig_becomeFR)(self, _cmd);
+    static unsigned long s_n = 0;
+    if (++s_n <= 20 || s_n % 20 == 0) {
+        NSLog(@"[KB-TEXTIN] SDL text field becomeFirstResponder #%lu -> %d (autocap=%ld autocorrect=%ld spell=%ld; 0/1/1 = None/No/No)",
+              s_n, (int)r, (long)tf.autocapitalizationType, (long)tf.autocorrectionType,
+              (long)tf.spellCheckingType);
+    }
+    return r;
+}
+
+static void ame_hardenSDLTextFieldClass(void) {
+    if (atomic_load(&ame_sdlTextFieldHardened)) return;
+    static os_unfair_lock s_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&s_lock);
+    if (!atomic_load(&ame_sdlTextFieldHardened)) {
+        Class cls = NSClassFromString(@"SDLUITextField");   // 不缓存失败：libSDL3 可能还没加载
+        Method m = cls != Nil ? class_getInstanceMethod(cls, @selector(becomeFirstResponder)) : NULL;
+        if (m != NULL) {
+            IMP inherited = method_getImplementation(m);
+            if (class_addMethod(cls, @selector(becomeFirstResponder), (IMP)ame_tf_becomeFirstResponder,
+                                method_getTypeEncoding(m))) {
+                ame_tfOrig_becomeFR = inherited;     // SDLUITextField 自己没实现：继承来的就是 super
+            } else {
+                ame_tfOrig_becomeFR = method_setImplementation(m, (IMP)ame_tf_becomeFirstResponder);
+            }
+            NSLog(@"[KB-TEXTIN] SDLUITextField hardened: autocap/autocorrect/spellcheck/smart punctuation/prediction "
+                  @"forced off on every becomeFirstResponder");
+            atomic_store(&ame_sdlTextFieldHardened, true);
+        }
+    }
+    os_unfair_lock_unlock(&s_lock);
+}
+
+// SurfaceViewController.pressesBegan（主线程）用：SDL 的隐藏文本框是否持有键盘焦点。
+BOOL Amethyst_SDLTextFieldIsFirstResponder(void) {
+    UITextField *tf = ame_sdlTextField;
+    return tf != nil && tf.isFirstResponder;
+}
+
 static bool ame_SDL_StartTextInput(void *window) {
+    ame_hardenSDLTextFieldClass();
     return ame_dispatchTextInputToMain(^{
         if (ame_real_StartTextInput != NULL) ame_real_StartTextInput(window);
     });
 }
 
-static bool ame_SDL_StartTextInputWithProperties(void *window,
-                                                 unsigned long long props) {
+static bool ame_SDL_StartTextInputWithProperties(void *window, uint32_t props) {
+    ame_hardenSDLTextFieldClass();
+    if ([NSThread isMainThread]) {
+        return ame_real_StartTextInputWithProperties != NULL
+                   ? ame_real_StartTextInputWithProperties(window, props) : false;
+    }
+    // 调用方可能在异步 block 执行前就销毁 props：在调用线程同步复制一份
+    // （SDL 属性 API 线程安全），用完即毁；SDL 自己也会再复制（SDL_video.c）。
+    static ame_fn_SDL_CreateProperties pCreate = NULL;
+    static ame_fn_SDL_CopyProperties pCopy = NULL;
+    static ame_fn_SDL_DestroyProperties pDestroy = NULL;
+    if (pCreate == NULL) pCreate = (ame_fn_SDL_CreateProperties)ame_real_dlsym("SDL_CreateProperties");
+    if (pCopy == NULL) pCopy = (ame_fn_SDL_CopyProperties)ame_real_dlsym("SDL_CopyProperties");
+    if (pDestroy == NULL) pDestroy = (ame_fn_SDL_DestroyProperties)ame_real_dlsym("SDL_DestroyProperties");
+    uint32_t copy = 0;
+    if (props != 0 && pCreate && pCopy && pDestroy) {
+        copy = pCreate();
+        if (copy != 0 && !pCopy(props, copy)) {
+            pDestroy(copy);
+            copy = 0;
+        }
+    }
     return ame_dispatchTextInputToMain(^{
         if (ame_real_StartTextInputWithProperties != NULL) {
-            ame_real_StartTextInputWithProperties(window, props);
+            ame_real_StartTextInputWithProperties(window, copy);   // 复制失败 = 默认属性，不碰调用方的 id
         }
+        if (copy != 0 && pDestroy) pDestroy(copy);
     });
 }
 
@@ -1915,6 +2152,27 @@ static ame_fn_glGetIntegerv ame_resolve_glGetIntegerv(void);
 static int ame_glScissorLogBudget = 8;
 static void ame_glScissor(int32_t x, int32_t y, int32_t width, int32_t height);      // 外层(重入保护)
 static void ame_glScissor_impl(int32_t x, int32_t y, int32_t width, int32_t height); // 真正实现
+static void ame_glViewport_impl(int32_t x, int32_t y, int32_t width, int32_t height);
+
+// [fix/mg-backend-recursion] 重入兜底：钩子被重入，说明渲染器把我们的钩子当成了它自己的
+// 后端实现（钩子 -> 渲染器 -> 钩子）。此时内层调用应交给渲染器真正的后端 —— iOS 上
+// MobileGlues 的后端固定是 App 内置的 ANGLE libGLESv2（mg_init_gles 即 pin 到这里）。
+// 用 NOLOAD 只查既有映射；取不到返回 NULL，由调用方退化为空操作。
+static void *ame_angleBackendSym(const char *name) {
+    static void *angle = NULL;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        NSString *path = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"Frameworks/libGLESv2.framework/libGLESv2"];
+        angle = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD);
+    }
+    if (angle == NULL || name == NULL) return NULL;
+    ame_dlsymBypassDepth++;
+    void *p = dlsym(angle, name);
+    ame_dlsymBypassDepth--;
+    return p;
+}
 
 // 判断某个 viewport 是否为「已知的错误候选」。只做精确匹配，不做比例推断，
 // 以免误伤渲染到 FBO 时的合法小 viewport（阴影贴图、GUI 元素、缩略图等）。
@@ -2812,7 +3070,21 @@ static void ame_fixStaleScissor(int eglW, int eglH) {
 static __thread int ame_glScissor_depth = 0;
 
 static void ame_glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
-    if (ame_glScissor_depth > 0) return;            // 重入: 空操作, 绝不回环
+    if (ame_glScissor_depth > 0) {
+        // 重入 = 渲染器把本钩子当成了后端。转给 ANGLE 的真实实现；取不到才空操作。
+        // （原先一律空操作：不再递归，但渲染器发往后端的 scissor 被整个吞掉。）
+        static ame_fn_glScissor backend = NULL;
+        static bool resolved = false;
+        if (!resolved) {
+            resolved = true;
+            backend = (ame_fn_glScissor)ame_angleBackendSym("glScissor");
+            if (backend == ame_glScissor) backend = NULL;
+            NSLog(@"[SDLHook] glScissor re-entered (renderer resolved our hook as its backend) -> %s",
+                  backend != NULL ? "forwarding to ANGLE" : "dropping inner call");
+        }
+        if (backend != NULL) backend(x, y, width, height);
+        return;
+    }
     ame_glScissor_depth++;
     ame_glScissor_impl(x, y, width, height);
     ame_glScissor_depth--;
@@ -2851,7 +3123,34 @@ static void ame_glScissor_impl(int32_t x, int32_t y, int32_t width, int32_t heig
     ame_real_glScissor(x, y, width, height);
 }
 
+// [fix/mg-backend-recursion] 与 ame_glScissor 同款外层：MobileGlues 在 SDL_GL_CreateContext
+// 期间（mg_init_gles -> init_target_gles）用 ANGLE 句柄解析 GLES.glViewport，那次查询曾被
+// 显式句柄接管换成本钩子；ame_real_glViewport 又是 MG 的 glViewport ⇒ 钩子 -> MG -> 钩子
+// 无限递归。iPad M5 / iPadOS 26.6 崩溃报告实证：ame_glViewport(sdl3_hook.m 调 real 处)
+// 自递归直至 dladdr 撞上栈保护页（EXC_BAD_ACCESS KERN_PROTECTION_FAILURE）。
+// 根治在 amethyst_sdl3_hook_resolve_impl（只接管指向渲染器本身的显式查询）；这里是兜底。
+static __thread int ame_glViewport_depth = 0;
+
 static void ame_glViewport(int32_t x, int32_t y, int32_t width, int32_t height) {
+    if (ame_glViewport_depth > 0) {
+        static ame_fn_glViewport backend = NULL;
+        static bool resolved = false;
+        if (!resolved) {
+            resolved = true;
+            backend = (ame_fn_glViewport)ame_angleBackendSym("glViewport");
+            if (backend == ame_glViewport) backend = NULL;
+            NSLog(@"[SDLHook] glViewport re-entered (renderer resolved our hook as its backend) -> %s",
+                  backend != NULL ? "forwarding to ANGLE" : "dropping inner call");
+        }
+        if (backend != NULL) backend(x, y, width, height);
+        return;
+    }
+    ame_glViewport_depth++;
+    ame_glViewport_impl(x, y, width, height);
+    ame_glViewport_depth--;
+}
+
+static void ame_glViewport_impl(int32_t x, int32_t y, int32_t width, int32_t height) {
     // 无条件记录入口参数，且必须早于任何提前返回：此前日志放在「解析到真实
     // 实现」之后，于是「拿不到实现而被静默丢弃」的情况一个字都不留，无法区分
     // 是 MC 没调用、还是调用被悄悄丢掉了。
@@ -3201,6 +3500,25 @@ static int g_ameSdlFirstConsultLogged = 0;
 /// 由 hooked_dlsym 在返回 orig_dlsym 之前调用。
 /// 返回非 NULL 表示本模块接管了该符号；否则返回 NULL 让调用方走原路径。
 /// ★ [SDL-FIRSTFRAME] 原实现改名 _impl，公开入口改为下方带计数的包装（行为不变）。
+// [fix/mg-backend-recursion] 显式句柄查询是否指向渲染器本身。
+// ame_glWrapExplicitHandle 打开后，原逻辑会接管【所有】显式句柄的 glViewport/glScissor 查询，
+// 前提是「渲染器 constructor 已解析完自己的 GLES 后端」。iOS 上的 MobileGlues 不满足：它在
+// SDL_GL_CreateContext 期间才跑 mg_init_gles -> init_target_gles，用 ANGLE libGLESv2 的句柄
+// proc_address(gles, "glViewport") 填后端表。那次查询若被换成钩子，GLES.glViewport 就是
+// ame_glViewport，而 ame_real_glViewport 是 MG 的 glViewport ⇒ 无限递归、栈溢出。
+// 只接管「同名符号经此句柄与经渲染器句柄解析到同一实现」的查询（即 LWJGL 用渲染器句柄取
+// 入口这一原本要纠正的路径）；渲染器查自己后端（ANGLE）的查询一律放行。
+static bool ame_explicitLookupTargetsRenderer(void *handle, const char *name) {
+    void *rh = ame_rendererHandle();
+    if (rh == NULL) return false;
+    if (handle == rh) return true;
+    ame_dlsymBypassDepth++;
+    void *viaRenderer = dlsym(rh, name);
+    void *viaHandle = dlsym(handle, name);
+    ame_dlsymBypassDepth--;
+    return viaRenderer != NULL && viaRenderer == viaHandle;
+}
+
 static void *amethyst_sdl3_hook_resolve_impl(void *handle, const char *name) {
     if (name == NULL) return NULL;
     // 本模块自身解析真实 GL 入口时不接管，否则会把包装版本当成真实实现缓存。
@@ -3212,7 +3530,9 @@ static void *amethyst_sdl3_hook_resolve_impl(void *handle, const char *name) {
     if (strcmp(name, "glViewport") == 0) {
         // 构造期（dlopen 中，dyld 持锁）放行显式句柄；上下文创建之后必须接管，
         // 否则 LWJGL 从渲染器句柄直接取走真实实现，每帧把 viewport 设回 points。
-        if (!ame_shouldMeddleGlEntry(handle) && !ame_glWrapExplicitHandle)
+        // 但只接管指向渲染器本身的查询，渲染器解析自己后端（ANGLE）时放行。
+        if (!ame_shouldMeddleGlEntry(handle) &&
+            (!ame_glWrapExplicitHandle || !ame_explicitLookupTargetsRenderer(handle, name)))
             return NULL;
         // 只认渲染器镜像里的实现。绝不回退 RTLD_DEFAULT：渲染器是 RTLD_LOCAL，
         // 全局表里那一份属于系统 OpenGLES 框架，拿它纠正 viewport 无效且会崩。
@@ -3239,7 +3559,9 @@ static void *amethyst_sdl3_hook_resolve_impl(void *handle, const char *name) {
         // 少了这道判定，MobileGlues 在 constructor 里 dlsym(gles_handle,
         // "glScissor") 会被接管并走进 ame_glSymbolTrusted() 的 dladdr()，
         // 与 dyld 加载锁争用死锁（26.2 + mobileglues 卡死 45s、黑屏无声音）。
-        if (!ame_shouldMeddleGlEntry(handle) && !ame_glWrapExplicitHandle)
+        // 上下文创建后同样只接管指向渲染器本身的查询（见 ame_explicitLookupTargetsRenderer）。
+        if (!ame_shouldMeddleGlEntry(handle) &&
+            (!ame_glWrapExplicitHandle || !ame_explicitLookupTargetsRenderer(handle, name)))
             return NULL;
         if (ame_real_glScissor == NULL ||
             !ame_glSymbolTrusted((const void *)ame_real_glScissor)) {

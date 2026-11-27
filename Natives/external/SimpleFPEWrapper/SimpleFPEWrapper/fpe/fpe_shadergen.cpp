@@ -10,10 +10,19 @@
 #include "../log.h"
 #include "types.h"
 #include <cstdio>
-#include <format>
+#include "fpe_format_compat.h"
 #include <string_view>
 #include <GL/gl.h>
 #include "../init.h"
+
+// Amethyst iOS: std::format 的浮点格式化在 libc++ 内部依赖 std::to_chars(float)，
+// 而该重载在 SDK 里标了 introduced=iOS 16.3，deployment target 14.0 下不可用。
+// 这里先用 snprintf 把 GLfloat 转成字符串，避免实例化那个 formatter。
+static std::string sfpew_ios_format_glfloat(GLfloat v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(v));
+    return std::string(buf);
+}
 
 #define DEBUG 0
 
@@ -1340,7 +1349,7 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
     auto& vpa = state.normalized_vpa;
     // LOG_D("[shadergen] enabled_ptr: 0x%x", vpa.enabled_pointers)
 #if DEBUG || GLOBAL_DEBUG
-    vs += std::format("// enabled_ptr: 0x{:x}\n", vpa.enabled_pointers);
+    vs += fpefmt::format("// enabled_ptr: 0x{:x}\n", vpa.enabled_pointers);
 #endif
     for (int i = 0; i < VERTEX_POINTER_COUNT; ++i) {
         bool enabled = ((vpa.enabled_pointers >> i) & 1);
@@ -1372,7 +1381,7 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
             else
                 type = enabled ? type2str(vp.type, vp.size) : type2str(GL_FLOAT, 4);
 
-            vs += std::format("layout (location = {}) in {} {};\n", vpa.cidx(i), type, in_name);
+            vs += fpefmt::format("layout (location = {}) in {} {};\n", vpa.cidx(i), type, in_name);
 
             if (usage == GL_VERTEX_ARRAY) { // GL_VERTEX_ARRAY will be written into gl_Position
                 continue;
@@ -1397,7 +1406,7 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
             // TODO: Fog / vertex lighting. Texture coordinates first pass
             // through the matrix belonging to their server texture unit.
             if (texid >= 0) {
-                scratch.vs_body += std::format("    {} = TexMat{} * {};\n", out_name, texid, in_name);
+                scratch.vs_body += fpefmt::format("    {} = TexMat{} * {};\n", out_name, texid, in_name);
                 // LOG_D("has_texcoord[%d] = true", texid)
                 scratch.has_texcoord[texid] = true;
             } else if (vpa.attributes[i].bgra && !sfpewBackendTakesBgra()) {
@@ -1406,9 +1415,9 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
                 // application's order. Undo that order here - the one place
                 // the wrapper can, without touching data the application owns
                 // (it may live in a buffer object it still writes to).
-                scratch.vs_body += std::format("    {} = {}.bgra;\n", out_name, in_name);
+                scratch.vs_body += fpefmt::format("    {} = {}.bgra;\n", out_name, in_name);
             } else {
-                scratch.vs_body += std::format("    {} = {};\n", out_name, in_name);
+                scratch.vs_body += fpefmt::format("    {} = {};\n", out_name, in_name);
             }
 
             if (usage == GL_COLOR_ARRAY) {
@@ -1425,30 +1434,30 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
     // ESSL 3.00 expresses that with the flat qualifier on both sides.
     const char* flat_q = state.shade_model == GL_FLAT ? "flat " : "";
     if (state.fpe_bools.lighting_enable && !scratch.has_vertex_color) {
-        vs += std::format("{}out vec4 vertexColor;\n", flat_q);
-        scratch.last_stage_linkage += std::format("{}in vec4 vertexColor;\n", flat_q);
+        vs += fpefmt::format("{}out vec4 vertexColor;\n", flat_q);
+        scratch.last_stage_linkage += fpefmt::format("{}in vec4 vertexColor;\n", flat_q);
         scratch.has_vertex_color = true;
     }
     if (state.fpe_bools.lighting_enable && state.light_model_two_side) {
-        vs += std::format("{}out vec4 vertexBackColor;\n", flat_q);
-        scratch.last_stage_linkage += std::format("{}in vec4 vertexBackColor;\n", flat_q);
+        vs += fpefmt::format("{}out vec4 vertexBackColor;\n", flat_q);
+        scratch.last_stage_linkage += fpefmt::format("{}in vec4 vertexBackColor;\n", flat_q);
         scratch.has_back_vertex_color = true;
     }
     if (state.fpe_bools.lighting_enable && state.light_model_color_ctrl == GL_SEPARATE_SPECULAR_COLOR) {
         // Specular rides its own varying and is added AFTER texturing.
-        vs += std::format("{}out vec3 vertexSpecular;\n", flat_q);
-        scratch.last_stage_linkage += std::format("{}in vec3 vertexSpecular;\n", flat_q);
+        vs += fpefmt::format("{}out vec3 vertexSpecular;\n", flat_q);
+        scratch.last_stage_linkage += fpefmt::format("{}in vec3 vertexSpecular;\n", flat_q);
         if (state.light_model_two_side) {
-            vs += std::format("{}out vec3 vertexBackSpecular;\n", flat_q);
-            scratch.last_stage_linkage += std::format("{}in vec3 vertexBackSpecular;\n", flat_q);
+            vs += fpefmt::format("{}out vec3 vertexBackSpecular;\n", flat_q);
+            scratch.last_stage_linkage += fpefmt::format("{}in vec3 vertexBackSpecular;\n", flat_q);
         }
     }
 
     // Units fed purely by texgen still need their varying.
     for (int i = 0; i < MAX_TEX; ++i) {
         if (!unit_uses_texgen(state, i) || scratch.has_texcoord[i]) continue;
-        vs += std::format("out vec4 texCoord{};\n", i);
-        scratch.last_stage_linkage += std::format("in vec4 texCoord{};\n", i);
+        vs += fpefmt::format("out vec4 texCoord{};\n", i);
+        scratch.last_stage_linkage += fpefmt::format("in vec4 texCoord{};\n", i);
         scratch.has_texcoord[i] = true;
         scratch.texgen_no_input[i] = true; // the texgen body block writes it
     }
@@ -1458,8 +1467,8 @@ void add_vs_inout(const fixed_function_state_t& state, scratch_t& scratch, std::
     }
     for (int i = 0; i < 6; ++i) {
         if (!state.fpe_bools.clip_plane_enable[i]) continue;
-        vs += std::format("out float vClipDistance{};\n", i);
-        scratch.last_stage_linkage += std::format("in float vClipDistance{};\n", i);
+        vs += fpefmt::format("out float vClipDistance{};\n", i);
+        scratch.last_stage_linkage += fpefmt::format("in float vClipDistance{};\n", i);
     }
     // defects-plan-2.md 2.3: GL_POINT_FADE_THRESHOLD_SIZE only has a
     // rendering effect alongside distance attenuation (spec 3.3 - the fade
@@ -1487,14 +1496,14 @@ void add_vs_uniforms(const fixed_function_state_t& state, scratch_t& scratch, st
         vs += "uniform mat4 ModelViewMat;\n"; // eye-space position source
     }
     for (int i = 0; i < 6; ++i) {
-        if (state.fpe_bools.clip_plane_enable[i]) vs += std::format("uniform vec4 ClipPlane{};\n", i);
+        if (state.fpe_bools.clip_plane_enable[i]) vs += fpefmt::format("uniform vec4 ClipPlane{};\n", i);
     }
     if (!state.fpe_bools.lighting_enable && texgen_needs_normal(state)) {
         vs += "uniform mat3 NormalMat;\n"; // sphere/normal/reflection maps
     }
     for (int i = 0; i < MAX_TEX; ++i) {
         if (!unit_uses_texgen(state, i)) continue;
-        vs += std::format("uniform vec4 TexGen{0}ObjPlanes[4];\n"
+        vs += fpefmt::format("uniform vec4 TexGen{0}ObjPlanes[4];\n"
                           "uniform vec4 TexGen{0}EyePlanes[4];\n",
                           i);
     }
@@ -1515,7 +1524,7 @@ void add_vs_uniforms(const fixed_function_state_t& state, scratch_t& scratch, st
         }
         for (int i = 0; i < MAX_LIGHTS; ++i) {
             if (!state.fpe_bools.light_enable[i]) continue;
-            vs += std::format("uniform vec4 Light{0}Ambient;\n"
+            vs += fpefmt::format("uniform vec4 Light{0}Ambient;\n"
                               "uniform vec4 Light{0}Diffuse;\n"
                               "uniform vec4 Light{0}Specular;\n"
                               "uniform vec4 Light{0}Position;\n"
@@ -1527,7 +1536,7 @@ void add_vs_uniforms(const fixed_function_state_t& state, scratch_t& scratch, st
     }
     for (int i = 0; i < MAX_TEX; ++i) {
         if (scratch.has_texcoord[i]) {
-            vs += std::format("uniform mat4 TexMat{};\n", i);
+            vs += fpefmt::format("uniform mat4 TexMat{};\n", i);
         }
     }
 }
@@ -1543,21 +1552,21 @@ void add_color_material(const fixed_function_state_t& state, GLenum face, const 
 
     switch (state.color_material_mode) {
     case GL_AMBIENT:
-        vs += std::format("    {}Ambient = incomingColor;\n", prefix);
+        vs += fpefmt::format("    {}Ambient = incomingColor;\n", prefix);
         break;
     case GL_DIFFUSE:
-        vs += std::format("    {}Diffuse = incomingColor;\n", prefix);
+        vs += fpefmt::format("    {}Diffuse = incomingColor;\n", prefix);
         break;
     case GL_EMISSION:
-        vs += std::format("    {}Emission = incomingColor;\n", prefix);
+        vs += fpefmt::format("    {}Emission = incomingColor;\n", prefix);
         break;
     case GL_AMBIENT_AND_DIFFUSE:
-        vs += std::format("    {}Ambient = incomingColor;\n"
+        vs += fpefmt::format("    {}Ambient = incomingColor;\n"
                           "    {}Diffuse = incomingColor;\n",
                           prefix, prefix);
         break;
     case GL_SPECULAR:
-        vs += std::format("    {}Specular = incomingColor;\n", prefix);
+        vs += fpefmt::format("    {}Specular = incomingColor;\n", prefix);
         break;
     default:
         break;
@@ -1566,18 +1575,18 @@ void add_color_material(const fixed_function_state_t& state, GLenum face, const 
 
 void add_lighting_calculation(const fixed_function_state_t& state, const std::string& prefix,
                               const std::string& normal, const std::string& output, std::string& vs) {
-    vs += std::format(
+    vs += fpefmt::format(
         "    vec3 {0}Lit = ({0}Emission + LightModelAmbient * {0}Ambient).rgb;\n"
         "    vec3 {0}SpecularSum = vec3(0.0);\n",
         prefix);
     // Viewer direction for the Blinn half-vector: the spec's non-local
     // viewer is the constant (0,0,1); local viewer looks at the eye origin.
-    vs += std::format("    vec3 {}EyeDir = {};\n", prefix,
+    vs += fpefmt::format("    vec3 {}EyeDir = {};\n", prefix,
                       state.light_model_local_viewer ? "normalize(-eyePosition.xyz)"
                                                      : "vec3(0.0, 0.0, 1.0)");
     for (int i = 0; i < MAX_LIGHTS; ++i) {
         if (!state.fpe_bools.light_enable[i]) continue;
-        vs += std::format(
+        vs += fpefmt::format(
             // Directional (w == 0) vs positional lights branch on uniform
             // data, so light parameter changes never require a new program.
             "    vec3 {2}LightDirection{0};\n"
@@ -1609,12 +1618,12 @@ void add_lighting_calculation(const fixed_function_state_t& state, const std::st
             prefix == std::string("front") ? "FrontMaterialShininess" : "BackMaterialShininess");
     }
     if (state.light_model_color_ctrl == GL_SEPARATE_SPECULAR_COLOR) {
-        vs += std::format("    vertex{}Specular = clamp({}SpecularSum, 0.0, 1.0);\n",
+        vs += fpefmt::format("    vertex{}Specular = clamp({}SpecularSum, 0.0, 1.0);\n",
                           prefix == std::string("front") ? "" : "Back", prefix);
     } else {
-        vs += std::format("    {0}Lit += {0}SpecularSum;\n", prefix);
+        vs += fpefmt::format("    {0}Lit += {0}SpecularSum;\n", prefix);
     }
-    vs += std::format("    {} = vec4(clamp({}Lit, 0.0, 1.0), clamp({}Diffuse.a, 0.0, 1.0));\n",
+    vs += fpefmt::format("    {} = vec4(clamp({}Lit, 0.0, 1.0), clamp({}Diffuse.a, 0.0, 1.0));\n",
                       output, prefix, prefix);
 }
 
@@ -1643,7 +1652,7 @@ void add_vs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
     }
     for (int i = 0; i < 6; ++i) {
         if (state.fpe_bools.clip_plane_enable[i])
-            vs += std::format("    vClipDistance{0} = dot(ClipPlane{0}, eyePosition);\n", i);
+            vs += fpefmt::format("    vClipDistance{0} = dot(ClipPlane{0}, eyePosition);\n", i);
     }
     if (fog_needs_view_position(state)) {
         vs += "    vViewPosition = eyePosition.xyz;\n";
@@ -1663,9 +1672,9 @@ void add_vs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
             // Generation happens BEFORE the texture matrix; rebuild the
             // source coordinate, splice generated components in, then apply
             // TexMat (overwriting the pass-through assignment above).
-            vs += std::format("    vec4 tgsrc{0} = {1};\n", i,
+            vs += fpefmt::format("    vec4 tgsrc{0} = {1};\n", i,
                               scratch.texgen_no_input[i] ? std::string("vec4(0.0, 0.0, 0.0, 1.0)")
-                                                         : std::format("UV{}", i));
+                                                         : fpefmt::format("UV{}", i));
             bool needs_reflect = false, needs_sphere = false;
             for (int c = 0; c < 4; ++c) {
                 if (!state.fpe_bools.texture_gen_enable[i][c]) continue;
@@ -1674,9 +1683,9 @@ void add_vs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
                 if (mode == GL_SPHERE_MAP || mode == GL_REFLECTION_MAP) needs_reflect = true;
             }
             if (needs_reflect)
-                vs += std::format("    vec3 tgR{0} = reflect(texgenU, texgenNormal);\n", i);
+                vs += fpefmt::format("    vec3 tgR{0} = reflect(texgenU, texgenNormal);\n", i);
             if (needs_sphere)
-                vs += std::format("    float tgM{0} = 2.0 * sqrt(tgR{0}.x * tgR{0}.x + tgR{0}.y * tgR{0}.y +\n"
+                vs += fpefmt::format("    float tgM{0} = 2.0 * sqrt(tgR{0}.x * tgR{0}.x + tgR{0}.y * tgR{0}.y +\n"
                                   "                              (tgR{0}.z + 1.0) * (tgR{0}.z + 1.0));\n",
                                   i);
             static const char* comp = "xyzw";
@@ -1686,25 +1695,25 @@ void add_vs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
                 std::string value;
                 switch (mode) {
                 case GL_OBJECT_LINEAR:
-                    value = std::format("dot(TexGen{}ObjPlanes[{}], Position)", i, c);
+                    value = fpefmt::format("dot(TexGen{}ObjPlanes[{}], Position)", i, c);
                     break;
                 case GL_EYE_LINEAR:
-                    value = std::format("dot(TexGen{}EyePlanes[{}], eyePosition)", i, c);
+                    value = fpefmt::format("dot(TexGen{}EyePlanes[{}], eyePosition)", i, c);
                     break;
                 case GL_SPHERE_MAP:
-                    value = std::format("tgR{0}.{1} / max(tgM{0}, 1e-6) + 0.5", i, comp[c]);
+                    value = fpefmt::format("tgR{0}.{1} / max(tgM{0}, 1e-6) + 0.5", i, comp[c]);
                     break;
                 case GL_NORMAL_MAP:
-                    value = c < 3 ? std::format("texgenNormal.{}", comp[c]) : std::string("1.0");
+                    value = c < 3 ? fpefmt::format("texgenNormal.{}", comp[c]) : std::string("1.0");
                     break;
                 case GL_REFLECTION_MAP:
                 default:
-                    value = c < 3 ? std::format("tgR{}.{}", i, comp[c]) : std::string("1.0");
+                    value = c < 3 ? fpefmt::format("tgR{}.{}", i, comp[c]) : std::string("1.0");
                     break;
                 }
-                vs += std::format("    tgsrc{}.{} = {};\n", i, comp[c], value);
+                vs += fpefmt::format("    tgsrc{}.{} = {};\n", i, comp[c], value);
             }
-            vs += std::format("    texCoord{0} = TexMat{0} * tgsrc{0};\n", i);
+            vs += fpefmt::format("    texCoord{0} = TexMat{0} * tgsrc{0};\n", i);
         }
     }
 
@@ -1750,10 +1759,10 @@ void add_fs_uniforms(const fixed_function_state_t& state, [[maybe_unused]] scrat
                                    : target == texture_target_kind_t::tex3d ? "sampler3D"
                                    : state.fpe_bools.texture_shadow_sample[i] ? "sampler2DShadow"
                                                                               : "sampler2D";
-        fs += std::format("uniform {} Sampler{};\n", sampler_type, i);
-        fs += std::format("uniform float LodBias{};\n", i);
+        fs += fpefmt::format("uniform {} Sampler{};\n", sampler_type, i);
+        fs += fpefmt::format("uniform float LodBias{};\n", i);
         if (state.texture_env_mode[i] == GL_BLEND || state.texture_env_mode[i] == GL_COMBINE) {
-            fs += std::format("uniform vec4 TexEnvColor{};\n", i);
+            fs += fpefmt::format("uniform vec4 TexEnvColor{};\n", i);
         }
     }
 
@@ -1790,14 +1799,14 @@ std::string combine_argument(const fixed_function_state_t& state, const texture_
     const GLenum source = rgb_domain ? env.source_rgb[arg] : env.source_alpha[arg];
     std::string src;
     if (source == GL_TEXTURE) {
-        src = std::format("texcolor{}", unit);
+        src = fpefmt::format("texcolor{}", unit);
     } else if (source >= GL_TEXTURE0 && source < GL_TEXTURE0 + MAX_TEX) {
         const int n = static_cast<int>(source - GL_TEXTURE0);
         src = active_texture_target(state, n) != texture_target_kind_t::none
-                  ? std::format("texcolor{}", n)
+                  ? fpefmt::format("texcolor{}", n)
                   : std::string("vec4(0.0)");
     } else if (source == GL_CONSTANT) {
-        src = std::format("TexEnvColor{}", unit);
+        src = fpefmt::format("TexEnvColor{}", unit);
     } else if (source == GL_PRIMARY_COLOR) {
         src = "primaryColor";
     } else { // GL_PREVIOUS
@@ -1807,18 +1816,18 @@ std::string combine_argument(const fixed_function_state_t& state, const texture_
     if (rgb_domain) {
         switch (operand) {
         case GL_ONE_MINUS_SRC_COLOR:
-            return std::format("(vec3(1.0) - {}.rgb)", src);
+            return fpefmt::format("(vec3(1.0) - {}.rgb)", src);
         case GL_SRC_ALPHA:
-            return std::format("vec3({}.a)", src);
+            return fpefmt::format("vec3({}.a)", src);
         case GL_ONE_MINUS_SRC_ALPHA:
-            return std::format("vec3(1.0 - {}.a)", src);
+            return fpefmt::format("vec3(1.0 - {}.a)", src);
         case GL_SRC_COLOR:
         default:
-            return std::format("{}.rgb", src);
+            return fpefmt::format("{}.rgb", src);
         }
     }
-    return operand == GL_ONE_MINUS_SRC_ALPHA ? std::format("(1.0 - {}.a)", src)
-                                             : std::format("{}.a", src);
+    return operand == GL_ONE_MINUS_SRC_ALPHA ? fpefmt::format("(1.0 - {}.a)", src)
+                                             : fpefmt::format("{}.a", src);
 }
 
 std::string combine_expression(GLenum function, const std::string& a0, const std::string& a1,
@@ -1827,21 +1836,21 @@ std::string combine_expression(GLenum function, const std::string& a0, const std
     case GL_REPLACE:
         return a0;
     case GL_ADD:
-        return std::format("({} + {})", a0, a1);
+        return fpefmt::format("({} + {})", a0, a1);
     case GL_ADD_SIGNED:
-        return std::format("({} + {} - {})", a0, a1, rgb_domain ? "vec3(0.5)" : "0.5");
+        return fpefmt::format("({} + {} - {})", a0, a1, rgb_domain ? "vec3(0.5)" : "0.5");
     case GL_INTERPOLATE:
-        return std::format("mix({1}, {0}, {2})", a0, a1, a2);
+        return fpefmt::format("mix({1}, {0}, {2})", a0, a1, a2);
     case GL_SUBTRACT:
-        return std::format("({} - {})", a0, a1);
+        return fpefmt::format("({} - {})", a0, a1);
     case GL_DOT3_RGB:
     case GL_DOT3_RGBA:
         if (rgb_domain)
-            return std::format("vec3(4.0 * dot({} - vec3(0.5), {} - vec3(0.5)))", a0, a1);
+            return fpefmt::format("vec3(4.0 * dot({} - vec3(0.5), {} - vec3(0.5)))", a0, a1);
         return a0; // alpha handled by the caller for DOT3_RGBA
     case GL_MODULATE:
     default:
-        return std::format("({} * {})", a0, a1);
+        return fpefmt::format("({} * {})", a0, a1);
     }
 }
 
@@ -1867,7 +1876,7 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
     fs += "void main() {\n";
     for (int i = 0; i < 6; ++i) {
         if (state.fpe_bools.clip_plane_enable[i])
-            fs += std::format("    if (vClipDistance{} < 0.0) discard;\n", i);
+            fs += fpefmt::format("    if (vClipDistance{} < 0.0) discard;\n", i);
     }
     if (state.fpe_bools.polygon_stipple_enable) {
         fs += "    if ((PolygonStipple[int(gl_FragCoord.y) & 31] &\n"
@@ -1907,7 +1916,7 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
             target == texture_target_kind_t::tex3d || target == texture_target_kind_t::cube;
         std::string coord =
             scratch.has_texcoord[i]
-                ? std::format("texCoord{}.{}", i, needs_3_component ? "xyz" : "xy")
+                ? fpefmt::format("texCoord{}.{}", i, needs_3_component ? "xyz" : "xy")
                 : (needs_3_component ? "vec3(0.0)" : "vec2(0.0)");
         // defects-plan-2.md 2.2: GL_POINT_SPRITE + GL_COORD_REPLACE (GL 1.4
         // spec 3.9.1) substitutes gl_PointCoord for this unit's texcoord -
@@ -1919,7 +1928,7 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
         // sample component has no point-sprite equivalent to replace it
         // with (unit_has_point_sprite_replace already excludes them).
         if (unit_has_point_sprite_replace(state, i)) {
-            coord = std::format(
+            coord = fpefmt::format(
                 "(IsPointPrimitive ? vec2(gl_PointCoord.x, PointSpriteLowerLeftOrigin ? "
                 "1.0 - gl_PointCoord.y : gl_PointCoord.y) : {})",
                 coord);
@@ -1933,14 +1942,14 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
             // always broadcasts the result across texcolor{0} the way the
             // default GL_LUMINANCE/GL_INTENSITY modes would (the pairing
             // every real ARB_shadow shadow map relies on).
-            const std::string ref = scratch.has_texcoord[i] ? std::format("texCoord{}.z", i)
+            const std::string ref = scratch.has_texcoord[i] ? fpefmt::format("texCoord{}.z", i)
                                                             : std::string("0.0");
-            fs += std::format("\n"
+            fs += fpefmt::format("\n"
                               "    // Texturing #{0} (GL_ARB_shadow depth compare)\n"
                               "    vec4 texcolor{0} = vec4(texture(Sampler{0}, vec3({1}, {2}), LodBias{0}));\n",
                               i, coord, ref);
         } else {
-            fs += std::format("\n"
+            fs += fpefmt::format("\n"
                               "    // Texturing #{0}\n"
                               "    vec4 texcolor{0} = texture(Sampler{0}, {1}, LodBias{0});\n",
                               i, coord);
@@ -1955,19 +1964,19 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
 
         switch (state.texture_env_mode[i]) {
         case GL_REPLACE:
-            fs += std::format("    color = texcolor{};\n", i);
+            fs += fpefmt::format("    color = texcolor{};\n", i);
             break;
         case GL_DECAL:
-            fs += std::format("    color.rgb = mix(color.rgb, texcolor{0}.rgb, texcolor{0}.a);\n", i);
+            fs += fpefmt::format("    color.rgb = mix(color.rgb, texcolor{0}.rgb, texcolor{0}.a);\n", i);
             break;
         case GL_BLEND:
-            fs += std::format(
+            fs += fpefmt::format(
                 "    color.rgb = mix(color.rgb, TexEnvColor{0}.rgb, texcolor{0}.rgb);\n"
                 "    color.a *= texcolor{0}.a;\n",
                 i);
             break;
         case GL_ADD:
-            fs += std::format("    color.rgb += texcolor{0}.rgb;\n"
+            fs += fpefmt::format("    color.rgb += texcolor{0}.rgb;\n"
                               "    color.a *= texcolor{0}.a;\n",
                               i);
             break;
@@ -1982,15 +1991,16 @@ void add_fs_body(const fixed_function_state_t& state, scratch_t& scratch, std::s
             const std::string rgb = combine_expression(env.combine_rgb, r0, r1, r2, true);
             // DOT3_RGBA replicates the dot product into alpha as well.
             const std::string alpha = env.combine_rgb == GL_DOT3_RGBA
-                                          ? std::format("4.0 * dot({} - vec3(0.5), {} - vec3(0.5))", r0, r1)
+                                          ? fpefmt::format("4.0 * dot({} - vec3(0.5), {} - vec3(0.5))", r0, r1)
                                           : combine_expression(env.combine_alpha, a0, a1, a2, false);
-            fs += std::format("    color = clamp(vec4(({}) * {:.1f}, ({}) * {:.1f}), 0.0, 1.0);\n",
-                              rgb, env.rgb_scale, alpha, env.alpha_scale);
+            fs += fpefmt::format("    color = clamp(vec4(({}) * {}, ({}) * {}), 0.0, 1.0);\n",
+                              rgb, sfpew_ios_format_glfloat(env.rgb_scale), alpha,
+                              sfpew_ios_format_glfloat(env.alpha_scale));
             break;
         }
         case GL_MODULATE:
         default:
-            fs += std::format("    color *= texcolor{};\n", i);
+            fs += fpefmt::format("    color *= texcolor{};\n", i);
             break;
         }
     }

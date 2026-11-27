@@ -5,6 +5,7 @@
 
 #import <sys/utsname.h>
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
 
 NSString *const ZinkPrefSection = @"zink";
 static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
@@ -12,6 +13,21 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
 @implementation ZinkConfig
 
 #pragma mark - Device Detection
+
+// Highest Apple GPU family Metal reports, mapped onto this enum's generations.
+// Apple7 = A14/M1, Apple8 = A15/A16/M2, Apple9 = A17 Pro/A18/M3/M4 and newer.
++ (AppleGPUGeneration)gpuGenerationFromMetalFamily {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) return AppleGPUGenerationUnknown;
+    if (@available(iOS 17.0, *)) {
+        if ([device supportsFamily:MTLGPUFamilyApple9]) return AppleGPUGenerationM4;
+    }
+    if ([device supportsFamily:MTLGPUFamilyApple8]) return AppleGPUGenerationM2;
+    if ([device supportsFamily:MTLGPUFamilyApple7]) return AppleGPUGenerationM1;
+    if ([device supportsFamily:MTLGPUFamilyApple6]) return AppleGPUGenerationA13;
+    if ([device supportsFamily:MTLGPUFamilyApple5]) return AppleGPUGenerationA12;
+    return AppleGPUGenerationUnknown;
+}
 
 + (AppleGPUGeneration)deviceGPUGeneration {
     if (_cachedGPUGeneration != AppleGPUGenerationUnknown) {
@@ -104,11 +120,22 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
         @"iPad14,4": @(AppleGPUGenerationM2),
         @"iPad14,5": @(AppleGPUGenerationA15),
         @"iPad14,6": @(AppleGPUGenerationA15),
+        // iPad Pro (M5), 2025
+        @"iPad17,1": @(AppleGPUGenerationM5),
+        @"iPad17,2": @(AppleGPUGenerationM5),
+        @"iPad17,3": @(AppleGPUGenerationM5),
+        @"iPad17,4": @(AppleGPUGenerationM5),
     };
 
     NSNumber *genNum = deviceMap[machine];
+    AppleGPUGeneration metalGen = AppleGPUGenerationUnknown;
     if (genNum) {
         _cachedGPUGeneration = (AppleGPUGeneration)[genNum integerValue];
+    } else if ((metalGen = [self gpuGenerationFromMetalFamily]) != AppleGPUGenerationUnknown) {
+        // Devices newer than the table above: ask Metal instead of guessing from
+        // the model string. The old fallback filed every unknown iPad as A12, which
+        // is how an M5 iPad Pro ended up with the A12 "Medium" recommendation.
+        _cachedGPUGeneration = metalGen;
     } else {
         NSString *model = UIDevice.currentDevice.model;
         if ([model containsString:@"iPad"]) {
@@ -146,6 +173,7 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
         case AppleGPUGenerationM2:  return @"M2";
         case AppleGPUGenerationM3:  return @"M3";
         case AppleGPUGenerationM4:  return @"M4";
+        case AppleGPUGenerationM5:  return @"M5";
         default: return @"Unknown";
     }
 }
@@ -196,6 +224,7 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
         case AppleGPUGenerationM2:
         case AppleGPUGenerationM3:
         case AppleGPUGenerationM4:
+        case AppleGPUGenerationM5:
             features |= ZinkAPIFeatureTessellationShader;
             features |= ZinkAPIFeatureGeometryShader;
             features |= ZinkAPIFeatureComputeShader;
@@ -238,6 +267,7 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
         case AppleGPUGenerationM2:
         case AppleGPUGenerationM3:
         case AppleGPUGenerationM4:
+        case AppleGPUGenerationM5:
             return ZinkOptimizationLevelUltra;
         default:
             return ZinkOptimizationLevelMedium;
@@ -488,6 +518,16 @@ static AppleGPUGeneration _cachedGPUGeneration = AppleGPUGenerationUnknown;
     //   不存在（已通过 strings 验证），此设置会被忽略。保留作为未来 MoltenVK
     //   版本的兼容性预留。Iris 的内置补丁已足够处理此问题。
     setenv("MVK_CONFIG_SHADER_INTERFACE_LINKING", "false", 1);
+
+    // [ZINK-PERF] init_loadDefaultEnv turns MoltenVK performance tracking on together
+    // with "disable game vsync", to diagnose the Vulkan swapchain's present mode.
+    // OSMesa/Zink presents without a swapchain, so here it only adds timing overhead
+    // to MoltenVK's work. Honour an explicit setting in the custom environment.
+    id customEnv = getPrefObject(@"java.env_variables");
+    if (![customEnv isKindOfClass:NSString.class] ||
+        ![(NSString *)customEnv containsString:@"MVK_CONFIG_PERFORMANCE_TRACKING"]) {
+        setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "0", 1);
+    }
 
     // Set shader cache to a writable path (Documents/.mesa_shader_cache)
     NSArray *docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);

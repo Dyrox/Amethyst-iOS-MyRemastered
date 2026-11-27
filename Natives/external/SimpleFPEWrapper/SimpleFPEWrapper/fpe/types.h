@@ -295,6 +295,12 @@ struct fixed_function_draw_size_t {
         };
         GLint data[VERTEX_POINTER_COUNT];
     };
+    // Amethyst iOS: 见 Natives/patch_sfpew_ios.py —— 匿名 union 内含
+    // 带 NSDMI 的匿名 struct，AppleClang 按 [class.default.ctor]/2 把默认
+    // 构造函数判为 deleted（fpe.cpp 的 no_context_state / make_unique 会炸）。
+    fixed_function_draw_size_t()
+        : vertex_size(0), normal_size(0), color_size(0), index_size(0), edge_size(0),
+          fog_size(0), secondary_color_size(0), texcoord_size{} {}
 };
 
 static_assert(offsetof(fixed_function_draw_size_t, texcoord_size) == 7 * sizeof(GLint),

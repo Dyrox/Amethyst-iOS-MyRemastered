@@ -314,6 +314,12 @@ void InitGLESCapabilities() {
                 g_gles_caps.GL_OES_depth_texture_float = 1;
             } else if (strcmp(extension, "GL_EXT_texture_norm16") == 0) {
                 g_gles_caps.GL_EXT_texture_norm16 = 1;
+            } else if (strcmp(extension, "GL_EXT_color_buffer_float") == 0) {
+                g_gles_caps.GL_EXT_color_buffer_float = 1;
+            } else if (strcmp(extension, "GL_EXT_color_buffer_half_float") == 0) {
+                g_gles_caps.GL_EXT_color_buffer_half_float = 1;
+            } else if (strcmp(extension, "GL_EXT_render_snorm") == 0) {
+                g_gles_caps.GL_EXT_render_snorm = 1;
             } else if (strcmp(extension, "GL_EXT_texture_rg") == 0) {
                 g_gles_caps.GL_EXT_texture_rg = 1;
             } else if (strcmp(extension, "GL_EXT_texture_query_lod") == 0) {

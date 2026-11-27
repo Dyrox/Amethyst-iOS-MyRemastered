@@ -185,14 +185,74 @@ void amethyst_task133_ensure_jvm_chain(void) {
 
 static bool (*g_real_SDL_SetWindowRelativeMouseMode)(void *window, bool enabled) = NULL;
 
-static bool amethyst_SDL_SetWindowRelativeMouseMode(void *window, bool enabled) {
-    // 先让 Amethyst 侧同步（isGrabbing / guiScale / 光标显隐），再交给真正的 SDL。
-    // 包装内部已有"状态未变化则跳过"的判断，重复调用无副作用。
-    CallbackBridge_syncGrabStateFromSDL(enabled ? YES : NO, "SetWindowRelativeMouseMode");
-    if (g_real_SDL_SetWindowRelativeMouseMode) {
-        return g_real_SDL_SetWindowRelativeMouseMode(window, enabled);
+// [SDL-FOCUS] 刚进世界鼠标视角不动、上滑回来才好（iPad 2026-11-26 23:09:20–32）。
+//
+// SDL 3.4 的相对鼠标模式只对「拥有键盘焦点」的窗口生效：SDL_SetWindowRelativeMouseMode
+// 只给窗口打 SDL_WINDOW_MOUSE_RELATIVE_MODE 标志，真正开启靠 SDL_UpdateRelativeMouseMode，
+// 而它读的是 SDL_GetKeyboardFocus()（libSDL3 反汇编 0x2eba4），为 NULL 就当关闭。关闭时
+// SDL 自己的 GCMouse mouseMovedHandler（它在 SDL_InitGCMouse 时覆盖了启动器挂的回调）
+// 检查 mouse_relative_mode==0，直接丢掉所有位移 → 视角不动。
+//
+// 为什么没有焦点：sdl3_hook.m 的建窗钩子复用 MC 建的第一个窗口——「RenderPearl OpenGL
+// Hidden Utility Window」，flags 0x8002000a（HIDDEN | NOT_FOCUSABLE）。之后的
+// 「Minecraft* 26.3」主窗口复用它，从未走过 UIKit_ShowWindow，所以 SDL 从没给过它键盘
+// 焦点（latestlog 里没有一条 "ShowWindow: re-fronting"）。上滑回来时 SDL 的生命周期
+// 观察者调 SDL_OnApplicationDidEnterForeground：给每个窗口 SDL_SetKeyboardFocus +
+// WINDOW_RESTORED，相对模式这才生效。
+//
+// 修法：MC 打开相对模式时若焦点不在它的窗口上，主线程上做一次 SDL 自己的
+// SDL_OnApplicationDidEnterForeground（公开 API，和上滑回来走的是同一条路）。
+static void ame_ensureSDLKeyboardFocus(void *window, const char *why) {
+    static void *(*getFocus)(void) = NULL;
+    static void (*didEnterForeground)(void) = NULL;
+    if (getFocus == NULL) getFocus = (void *(*)(void))dlsym(RTLD_DEFAULT, "SDL_GetKeyboardFocus");
+    if (didEnterForeground == NULL)
+        didEnterForeground = (void (*)(void))dlsym(RTLD_DEFAULT, "SDL_OnApplicationDidEnterForeground");
+    if (window == NULL || getFocus == NULL || didEnterForeground == NULL) return;
+    void *focus = getFocus();
+    if (focus == window) return;
+    static unsigned long s_n = 0;
+    unsigned long n = ++s_n;
+    if (n <= 20) {
+        NSLog(@"[SDL-FOCUS] %s: SDL keyboard focus=%p, MC window=%p -> SDL ignores relative mode "
+              @"(GCMouse motion dropped); restoring focus #%lu", why, focus, window, n);
     }
-    return false;
+    void *(*getFocusFn)(void) = getFocus;
+    void (*restoreFn)(void) = didEnterForeground;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (getFocusFn() == window) return;
+        // Inactive/background: SDL's own lifecycle observer restores focus on becoming active.
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+            if (n <= 20) NSLog(@"[SDL-FOCUS] app not active; SDL restores focus itself on becoming active");
+            return;
+        }
+        restoreFn();
+        void *now = getFocusFn();
+        if (n <= 20) {
+            NSLog(@"[SDL-FOCUS] SDL_OnApplicationDidEnterForeground -> focus=%p (%s)",
+                  now, now == window ? "MC window, relative mode live" : "STILL NOT the MC window");
+        }
+    });
+}
+
+static bool amethyst_SDL_SetWindowRelativeMouseMode(void *window, bool enabled) {
+    // [GRAB-SYNC] 先交给真正的 SDL，再按 SDL 实际结果同步 Amethyst 侧（isGrabbing /
+    // guiScale / 光标显隐 / 指针锁定）。原先顺序相反：同步里派发到主线程的
+    // updateGrabState -> sendCursorPos 轮询可能先于真正的调用读到 SDL 的旧标志并写回，
+    // 造成 grab 0/1 反复翻转。SDL 设置失败时会把标志改回去，所以以读回值为准。
+    bool ok = g_real_SDL_SetWindowRelativeMouseMode
+                  ? g_real_SDL_SetWindowRelativeMouseMode(window, enabled) : false;
+    static bool (*getRelMode)(void *) = NULL;
+    if (getRelMode == NULL) getRelMode = (bool (*)(void *))dlsym(RTLD_DEFAULT, "SDL_GetWindowRelativeMouseMode");
+    bool state = (getRelMode != NULL && window != NULL) ? getRelMode(window) : enabled;
+    if (state != enabled) {
+        NSLog(@"[GRAB-SYNC] SDL_SetWindowRelativeMouseMode(%d) -> ok=%d, SDL reports %d; syncing SDL's value",
+              (int)enabled, (int)ok, (int)state);
+    }
+    // 包装内部已有"状态未变化则跳过"的判断，重复调用无副作用。
+    CallbackBridge_syncGrabStateFromSDL(state ? YES : NO, "SetWindowRelativeMouseMode");
+    if (enabled && state) ame_ensureSDLKeyboardFocus(window, "relative mode on");
+    return ok;
 }
 
 // SDL3 有两套鼠标抓取 API，语义相近但入口不同：
@@ -203,7 +263,11 @@ static bool amethyst_SDL_SetWindowRelativeMouseMode(void *window, bool enabled) 
 static bool (*g_real_SDL_SetWindowMouseGrab)(void *window, bool grabbed) = NULL;
 
 static bool amethyst_SDL_SetWindowMouseGrab(void *window, bool grabbed) {
-    CallbackBridge_syncGrabStateFromSDL(grabbed ? YES : NO, "SetWindowMouseGrab");
+    // [GRAB-SYNC] 只透传、不再同步 isGrabbing：MC 26.3 只在独占全屏时用它把指针限制在
+    // 窗口内（Window.java），与「视角抓取」无关；拿它同步会让菜单里也锁指针。
+    // 视角抓取只看 SDL_SetWindowRelativeMouseMode。
+    static unsigned long s_n = 0;
+    if (++s_n <= 10) NSLog(@"[GRAB-SYNC] SDL_SetWindowMouseGrab(%d) passed through (not a camera grab)", (int)grabbed);
     if (g_real_SDL_SetWindowMouseGrab) {
         return g_real_SDL_SetWindowMouseGrab(window, grabbed);
     }

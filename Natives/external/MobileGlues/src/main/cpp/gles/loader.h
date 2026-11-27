@@ -200,6 +200,11 @@ extern "C"
         int GL_OES_depth24;
         int GL_OES_depth_texture_float;
         int GL_EXT_texture_norm16;
+        // Colour-renderability of float / signed-normalized formats on ES 3.0
+        // (core from ES 3.2 for the float ones). See mg_promote_render_target_format.
+        int GL_EXT_color_buffer_float;
+        int GL_EXT_color_buffer_half_float;
+        int GL_EXT_render_snorm;
         int GL_EXT_texture_rg;
         int GL_EXT_texture_query_lod;
         int GL_EXT_draw_elements_base_vertex;

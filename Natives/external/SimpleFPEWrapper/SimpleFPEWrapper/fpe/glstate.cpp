@@ -12,7 +12,7 @@
 #include "fpe_shadergen.h"
 #include "../init.h"
 #include <cstring>
-#include <format>
+#include "fpe_format_compat.h"
 #include <glm/gtc/matrix_inverse.hpp>
 
 #define DEBUG 0
@@ -52,25 +52,25 @@ void program_uniform_locations_t::initialize(GLuint program) {
     point_fade_threshold = location("PointFadeThreshold");
     is_point_primitive = location("IsPointPrimitive");
     point_sprite_lower_left_origin = location("PointSpriteLowerLeftOrigin");
-    for (int i = 0; i < 6; ++i) clip_planes[i] = location(std::format("ClipPlane{}", i));
+    for (int i = 0; i < 6; ++i) clip_planes[i] = location(fpefmt::format("ClipPlane{}", i));
     polygon_stipple_rows = location("PolygonStipple");
 
     for (int i = 0; i < MAX_LIGHTS; ++i) {
-        light_ambient[i] = location(std::format("Light{}Ambient", i));
-        light_diffuse[i] = location(std::format("Light{}Diffuse", i));
-        light_specular[i] = location(std::format("Light{}Specular", i));
-        light_position[i] = location(std::format("Light{}Position", i));
-        light_attenuation[i] = location(std::format("Light{}Attenuation", i));
-        light_spot_direction[i] = location(std::format("Light{}SpotDirection", i));
-        light_spot_params[i] = location(std::format("Light{}SpotParams", i));
+        light_ambient[i] = location(fpefmt::format("Light{}Ambient", i));
+        light_diffuse[i] = location(fpefmt::format("Light{}Diffuse", i));
+        light_specular[i] = location(fpefmt::format("Light{}Specular", i));
+        light_position[i] = location(fpefmt::format("Light{}Position", i));
+        light_attenuation[i] = location(fpefmt::format("Light{}Attenuation", i));
+        light_spot_direction[i] = location(fpefmt::format("Light{}SpotDirection", i));
+        light_spot_params[i] = location(fpefmt::format("Light{}SpotParams", i));
     }
     for (int i = 0; i < MAX_TEX; ++i) {
-        sampler[i] = location(std::format("Sampler{}", i));
-        texture_matrix[i] = location(std::format("TexMat{}", i));
-        texture_env_color[i] = location(std::format("TexEnvColor{}", i));
-        lod_bias[i] = location(std::format("LodBias{}", i));
-        texgen_obj_planes[i] = location(std::format("TexGen{}ObjPlanes", i));
-        texgen_eye_planes[i] = location(std::format("TexGen{}EyePlanes", i));
+        sampler[i] = location(fpefmt::format("Sampler{}", i));
+        texture_matrix[i] = location(fpefmt::format("TexMat{}", i));
+        texture_env_color[i] = location(fpefmt::format("TexEnvColor{}", i));
+        lod_bias[i] = location(fpefmt::format("LodBias{}", i));
+        texgen_obj_planes[i] = location(fpefmt::format("TexGen{}ObjPlanes", i));
+        texgen_eye_planes[i] = location(fpefmt::format("TexGen{}EyePlanes", i));
     }
 }
 

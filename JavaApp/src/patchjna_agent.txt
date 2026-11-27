@@ -1,2 +1,3 @@
 Agent-Class: net.kdt.patchjna.PatchJNAAgent
 Premain-Class: net.kdt.patchjna.PatchJNAAgent
+Class-Path: metallum_agent.jar

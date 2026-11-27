@@ -1903,11 +1903,19 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
     // ============================================================================
     // JNA 加载路径
     // ============================================================================
-    // JNA 5.13.0 的 darwin-aarch64 libjnidispatch 从 JAR 中提取后能正常加载。
     // Tools.java / MinecraftResourceUtils.m 已强制将 JNA 替换为 5.13.0
     // （MC 26.3+ 要求的 5.17.0 在 iOS 上会导致 native crash）。
-    // 保留 boot.library.path 以便未来内置 iOS arm64 版 libjnidispatch。
+    // Frameworks/libjnidispatch.dylib 为随 App 签名的 iOS arm64 构建（scripts/build_jnidispatch_ios.sh）；
+    // JNA 从 JAR 解压到数据容器的副本在 TXM 设备上会因 code signature invalid 被 dlopen 拒绝。
     PUSH_MARGV_FORMAT(@"-Djna.boot.library.path=%@", frameworksPath);
+
+    // sqlite-jdbc（Bingout 等模组）同理：默认把 native 解压到 tmp 再 dlopen，iOS 拒绝。
+    // 指向随 App 签名的 Frameworks/libsqlitejdbc.dylib（scripts/retarget_sqlitejdbc_ios.sh）。
+    // sqlite-jdbc 先试 org.sqlite.lib.path，失败才回落到解压，所以对不用 sqlite 的实例无影响。
+    if ([NSFileManager.defaultManager fileExistsAtPath:[frameworksPath stringByAppendingPathComponent:@"libsqlitejdbc.dylib"]]) {
+        PUSH_MARGV_FORMAT(@"-Dorg.sqlite.lib.path=%@", frameworksPath);
+        PUSH_MARGV_LITERAL("-Dorg.sqlite.lib.name=libsqlitejdbc.dylib");
+    }
 
     // ============================================================================
     // 帧率解锁第四层：JVM 系统属性
@@ -2115,6 +2123,9 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
             metallumMcVersionId = (NSString *)launchTarget;
         }
         NSInteger metallumMcMajor = ame98_mcMajorFromVersionId(metallumMcVersionId);
+        // Iris 与 agent 可以共存：v16 agent 在非 Metal 渲染器下 transform 于 MouseHandler/CTC 之后
+        // 直接返回，不会把 classes263（MetalGpuTexture 等）定义进 Knot，因而不会在 Iris 准备
+        // mixin 前提前加载 renderpearl GpuTexture。旧 5.1.0 自带的 v15 agent 才有该问题。
         if (metallumMcMajor >= 26) {
             PUSH_MARGV_FORMAT(@"-javaagent:%@/metallum_agent.jar=", librariesPath);
             // 把实例的 MC 版本 id 传给 agent（按版本选 metallum 类映射）

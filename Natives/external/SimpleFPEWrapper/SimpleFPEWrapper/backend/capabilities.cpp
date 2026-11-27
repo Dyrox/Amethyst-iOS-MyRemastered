@@ -14,6 +14,36 @@
 #include <cstdlib>
 #include <cstring>
 
+
+// Amethyst iOS: iOS 上 backend “是否 OpenGL ES” 的判定在 SFPEW 内部并不统一：
+//   sfpewDesktopGLVersion()   strstr(raw, "OpenGL ES ")      带尾随空格
+//   detect_backend_target()   strstr(version, "OpenGL ES")   不带尾随空格
+// MobileGL-gles 的自述串 "4.6.0 MobileGL 26.09-dev, Direct (OpenGL ES) Backend"
+// 里 "OpenGL ES" 后面紧跟右括号而不是空格，于是带空格版本判“非 ES”、不带空格
+// 版本判“ES”，同一个后端在两个函数里结论相反。
+//
+// 默认取“带空格”那一支，理由（实测，非推断）：MobileGL-gles 是
+// desktop GL 4.6 -> ES 3.0 的转译层，它对外报 4.6、内部是 ES 3.0，
+// 也就是说它的输入契约是 desktop GLSL，desktop->ES 由它自己完成。
+// 安卓那边的 mobileglues 自述串 "4.0.0 MobileGlues 1.3.5" 不含
+// "OpenGL ES"，detect_backend_target() 判它为 desktop，转译目标
+// GLSL 4.x0，光影包能开 —— 这正是我们要镜像的模型。
+// 若按不带空格判成 ES，转译目标会落成 ESSL 300，desktop GLSL 120
+// 的光影包转译失败后回退原码，原码在 ES 上下文里编译报
+// "'texture' : can't use function syntax on variable"，于是黑屏。
+// 带空格仍能正确识别真 ES 后端（"OpenGL ES 3.0"），只有
+// "(OpenGL ES)" 这类描述性后缀不再误判。
+// 逃逸阀（不用重新构建）：
+//   AMETHYST_SFPEW_BACKEND_ES=0  -> 强制按桌面 backend 判定
+//   AMETHYST_SFPEW_BACKEND_ES=1  -> 强制按 ES backend 判定
+static int sfpewIosBackendReportsES(const char* version) {
+    const char* override = std::getenv("AMETHYST_SFPEW_BACKEND_ES");
+    if (override != nullptr && override[0] != '\0') {
+        return std::strcmp(override, "0") == 0 ? 0 : 1;
+    }
+    return std::strstr(version, "OpenGL ES ") != nullptr ? 1 : 0;
+}
+
 bool sfpewBackendIsES() {
     // -1 until a context has answered; never cached from a failed query, so an
     // early call cannot pin the wrong answer for the process lifetime.
@@ -22,7 +52,7 @@ bool sfpewBackendIsES() {
         const GLubyte* raw =
             g_glFuncs.glGetString != nullptr ? g_glFuncs.glGetString(GL_VERSION) : nullptr;
         if (raw == nullptr) return false;
-        cached = std::strstr((const char*)raw, "OpenGL ES") != nullptr ? 1 : 0;
+        cached = sfpewIosBackendReportsES((const char*)raw);
     }
     return cached != 0;
 }

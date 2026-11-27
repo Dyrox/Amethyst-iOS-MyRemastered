@@ -372,11 +372,115 @@ static GameSurfaceView* pojavWindow;
 
 @end
 
-// Forward declaration: findSDL_uikitview is defined further down this file
-// (after the @implementation block, near touchesBegan). Declaring it here
-// avoids an implicit-declaration warning when pressesBegan/pressesEnded
-// forward physical keyboard events to the embedded SDL_uikitview.
-static UIView *findSDL_uikitview(UIView *root);
+
+// [KB-GATE] HID usage -> who sent the key-down: 1 = launcher KeyboardInput, 2 = SDL itself
+// (see pressesBegan). Main thread only.
+static uint8_t ame_keyOwner[256];
+
+// [PTR-LOCK] forced re-request state (main thread only), see ame_schedulePointerRelockCheck.
+static BOOL ame_ptrLockForceOff = NO;
+static int ame_ptrRelockAttempts = 0;
+// [PTR-ESC] Bumped on every system lock change and every MC grab change (main thread).
+// The Esc fallback below only acts if nothing changed since the Esc it was armed for.
+static unsigned long ame_ptrLockGen = 0;
+// [PTR-ESC] Fallback release: prefersPointerLocked reports NO until MC's grab changes.
+static BOOL ame_ptrEscReleased = NO;
+static __weak SurfaceViewController *ame_ptrSurfaceVC = nil;
+
+// —— [PTR-ESC] iPadOS 自带的「Esc 退出指针锁定」——
+//
+// iPad 实测日志（2026-11-26 20:56，SpringBoard + UIKit 系统日志）：指针锁定期间按 Esc，
+// UIKit 不把这个键交给键盘系统，而是 3–5 ms 内直接调用
+// -[UIWindowScene _unlockPointerLockState:] 发出 _UIPointerUnlockAction 强制解锁。
+// 在 iPadOS 26「窗口化 App」模式下，SpringBoard 随后把 SBMainSwitcherWindow（App 切换器 /
+// 窗口管理层）盖到 App 上：App 被缩小一圈显示成卡片、所有指针悬停/点击都被切换器截走
+// （App 收到 0 个事件），点一下只会让卡片动画放大，直到上滑回主屏再回来才恢复。
+// 由 App 自己取消锁定（prefersPointerLocked -> NO，例如 MC 打开背包/暂停菜单）的
+// 5 次全都没有触发这个接管；UIKit 强制解锁的 2 次全部触发。
+//
+// 所以在 MC 26.3（SDL 路径）抓着鼠标时拦下这次强制解锁：MC 经 GameController 照样收到
+// Esc、打开暂停菜单并释放抓取，启动器随即走正常路径取消锁定。
+//
+// 6.0.7 的保险是「600 ms 后 MC 仍抓着鼠标就调用原始系统解锁」，iPad 实测（22:49:29–30）
+// 它本身就是凶手：Esc 打开暂停菜单（App 自己解锁，正常），用户再按 Esc 回到游戏（重新
+// 锁定），dispatch_after 的 60 ms 余量让保险恰好在这之后触发，看到「抓着 + 已锁定」就发出
+// _UIPointerUnlockAction，切换器接管。系统解锁这条路在游戏里只会导致接管，所以永远不再
+// 调用它。保险改为：Esc 之后锁定和 MC 抓取都没变过（ame_ptrLockGen 不变）时，才由
+// App 自己取消锁定（ame_ptrEscReleased -> prefersPointerLocked NO），直到 MC 抓取变化。
+static IMP ame_orig_unlockPointerLockState = NULL;
+
+static void ame_UIWindowScene_unlockPointerLockState(UIWindowScene *scene, SEL cmd, id arg) {
+    void (*orig)(id, SEL, id) = (void (*)(id, SEL, id))ame_orig_unlockPointerLockState;
+    BOOL guardIt = CallbackBridge_isSDLInputPath() && isGrabbing &&
+                   scene.activationState == UISceneActivationStateForegroundActive;
+    static unsigned long s_n = 0;
+    ++s_n;
+    if (!guardIt) {
+        if (s_n <= 20) NSLog(@"[PTR-ESC] UIKit Esc-unlock #%lu passed through (sdlPath=%d isGrabbing=%d arg=%@)",
+                             s_n, CallbackBridge_isSDLInputPath(), (int)isGrabbing, [arg class]);
+        if (orig) orig(scene, cmd, arg);
+        return;
+    }
+    if (s_n <= 40 || s_n % 20 == 0) {
+        NSLog(@"[PTR-ESC] UIKit Esc-unlock #%lu suppressed while MC holds the grab (MC pauses on Esc and releases it; arg=%@)",
+              s_n, [arg class]);
+    }
+    unsigned long gen = ame_ptrLockGen;
+    __weak UIWindowScene *weakScene = scene;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        UIWindowScene *s = weakScene;
+        if (s == nil) return;
+        if (gen != ame_ptrLockGen) {
+            NSLog(@"[PTR-ESC] fallback skipped: lock/grab changed since the Esc (MC handled it)");
+            return;
+        }
+        if (!isGrabbing || !s.pointerLockState.isLocked ||
+            s.activationState != UISceneActivationStateForegroundActive) return;
+        // MC did not react to the Esc. Never call the system unlock (it hands the pointer to
+        // SpringBoard's switcher); release the lock the app-initiated way instead.
+        NSLog(@"[PTR-ESC] MC still grabbing 600 ms after Esc and nothing changed -> app-side release");
+        ame_ptrEscReleased = YES;
+        [ame_ptrSurfaceVC setNeedsUpdateOfPrefersPointerLocked];
+    });
+}
+
+static void ame_installPointerEscGuard(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL sel = NSSelectorFromString(@"_unlockPointerLockState:");
+        Method m = class_getInstanceMethod(UIWindowScene.class, sel);
+        if (m == NULL || strcmp(method_getTypeEncoding(m) + strlen(method_getTypeEncoding(m)) - 3, "@16") != 0) {
+            NSLog(@"[PTR-ESC] -[UIWindowScene _unlockPointerLockState:] not found or signature changed (%s); guard not installed",
+                  m ? method_getTypeEncoding(m) : "missing");
+            return;
+        }
+        ame_orig_unlockPointerLockState = method_setImplementation(m, (IMP)ame_UIWindowScene_unlockPointerLockState);
+        NSLog(@"[PTR-ESC] guard installed on -[UIWindowScene _unlockPointerLockState:]");
+    });
+}
+
+// [KB-TEXT-DEDUP] UIKit has no public "current first responder" getter; sending
+// an action to a nil target delivers it to the first responder, which records itself.
+static __weak UIResponder *ame_kbFirstResponder = nil;
+@interface UIResponder (AmeKBFirstResponder)
+- (void)ame_kbCaptureFirstResponder:(id)sender;
+@end
+@implementation UIResponder (AmeKBFirstResponder)
+- (void)ame_kbCaptureFirstResponder:(id)sender {
+    ame_kbFirstResponder = self;
+}
+@end
+
+// True when a text-input view (SDL's hidden UITextField after SDL_StartTextInput,
+// or the launcher's TrackedTextField) holds the keyboard focus and will produce the
+// text for a key press by itself.
+static BOOL ame_textFieldHasKeyboardFocus(void) {
+    ame_kbFirstResponder = nil;
+    [UIApplication.sharedApplication sendAction:@selector(ame_kbCaptureFirstResponder:)
+                                             to:nil from:nil forEvent:nil];
+    UIResponder *fr = ame_kbFirstResponder;
+    return fr != nil && [fr conformsToProtocol:@protocol(UIKeyInput)];
+}
 
 @implementation SurfaceViewController
 
@@ -1193,6 +1297,50 @@ static UIView *findSDL_uikitview(UIView *root);
     self.swipeableButtons = [[NSMutableArray alloc] init];
 
     [KeyboardInput initKeycodeTable];
+    // [PTR-LOCK] Diagnostic: iPadOS grants pointer lock only to a full-screen,
+    // frontmost scene and treats prefersPointerLocked as a preference (WWDC20
+    // "Bring keyboard and mouse gaming to iPad"). The launcher runs in a windowed
+    // scene here ("当前窗口模式不允许以编程方式更改界面方向"), so log what the
+    // system actually decides whenever the lock state changes.
+    // latestlog 13: iPadOS releases the lock the moment Esc is pressed, before MC has
+    // reacted ("unlocked (prefersPointerLocked=1 isGrabbing=1)" precedes "grab state -> 0").
+    // That is fine when MC then ungrabs (pause screen), but nothing ever asked for the
+    // lock again when the app still wanted it, so the pointer floated over a grabbed game.
+    // ame_schedulePointerRelockCheck re-requests it (bounded) in that case.
+    if (@available(iOS 14.0, *)) {
+        ame_ptrSurfaceVC = self;
+        ame_installPointerEscGuard();
+        __weak typeof(self) weakSelf = self;
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIPointerLockStateDidChangeNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            SurfaceViewController *strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            UIPointerLockState *state = note.object;
+            BOOL isState = [state isKindOfClass:UIPointerLockState.class];
+            ame_ptrLockGen++;
+            NSLog(@"[PTR-LOCK] system pointer lock -> %@ (prefersPointerLocked=%d isGrabbing=%d GCMouse=%lu)",
+                  isState ? (state.isLocked ? @"LOCKED" : @"unlocked") : @"n/a",
+                  [strongSelf prefersPointerLocked], (int)isGrabbing, (unsigned long)GCMouse.mice.count);
+            if (isState && state.isLocked) {
+                ame_ptrRelockAttempts = 0;
+            } else if (isState) {
+                [strongSelf ame_schedulePointerRelockCheck:@"system unlocked"];
+            }
+        }];
+    }
+    // [KB-GATE] Keys held while a hardware keyboard detaches: GCKeyboard sends no key-up
+    // and SDL keeps them pressed, so MC would keep walking. Release them in SDL.
+    if (@available(iOS 14.0, *)) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidDisconnectNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            memset(ame_keyOwner, 0, sizeof(ame_keyOwner));
+            CallbackBridge_sdlResetKeyboard();
+        }];
+    }
     self.mouseConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         GCMouse* mouse = note.object;
         [self registerMouseCallbacks:mouse];
@@ -1556,8 +1704,50 @@ static UIView *findSDL_uikitview(UIView *root);
     }
     self.scrollPanGesture.enabled = !isGrabbing;
     self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+    ame_ptrRelockAttempts = 0;
+    ame_ptrLockGen++;
+    ame_ptrEscReleased = NO;   // [PTR-ESC] the fallback release lasts only until MC's grab changes
     [self setNeedsUpdateOfPrefersPointerLocked];
+    // With the virtual mouse on, prefersPointerLocked stays YES across grab changes, so
+    // a lock the system dropped (e.g. on Esc) would never be requested again.
+    [self ame_schedulePointerRelockCheck:@"grab changed"];
     [self updateControlHiddenState:NO];
+}
+
+// [PTR-LOCK] prefersPointerLocked is only a preference: UIKit re-evaluates it on
+// setNeedsUpdateOfPrefersPointerLocked, and a request that does not change the value is
+// not a new request. If the lock is gone while we still want it, briefly report NO and
+// then YES again so iPadOS sees a fresh request. At most 3 tries per grab change or
+// unlock, and only while the scene is frontmost (otherwise iPadOS refuses anyway).
+- (void)ame_schedulePointerRelockCheck:(NSString *)why {
+    if (@available(iOS 14.0, *)) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            SurfaceViewController *strongSelf = weakSelf;
+            if (strongSelf == nil || ame_ptrLockForceOff) return;
+            UIWindowScene *scene = strongSelf.view.window.windowScene;
+            if (scene == nil || scene.activationState != UISceneActivationStateForegroundActive) return;
+            if (![strongSelf prefersPointerLocked] || scene.pointerLockState.isLocked) return;
+            if (ame_ptrRelockAttempts >= 3) {
+                if (ame_ptrRelockAttempts++ == 3) {
+                    NSLog(@"[PTR-LOCK] iPadOS keeps refusing the lock (%@); giving up until the next grab change. "
+                          @"Pointer lock needs the app full screen and frontmost.", why);
+                }
+                return;
+            }
+            ame_ptrRelockAttempts++;
+            NSLog(@"[PTR-LOCK] lock lost while prefersPointerLocked=1 isGrabbing=%d (%@) -> re-requesting #%d",
+                  (int)isGrabbing, why, ame_ptrRelockAttempts);
+            ame_ptrLockForceOff = YES;
+            [strongSelf setNeedsUpdateOfPrefersPointerLocked];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                ame_ptrLockForceOff = NO;
+                SurfaceViewController *again = weakSelf;
+                [again setNeedsUpdateOfPrefersPointerLocked];
+                [again ame_schedulePointerRelockCheck:@"verify"];
+            });
+        });
+    }
 }
 
 // Task87：LTW × MC 26.x 兼容性预检 ------------------------------------------
@@ -2279,36 +2469,125 @@ static BOOL ame87_mcVersionRequiresTextureBuffer(NSString *mcVersionId) {
     }
 }
 
+// —— [KB-GATE] 硬件键盘：谁把按键/文字交给 MC ——
+//
+// GLFW 时代（MC ≤ 26.2）：一切照旧，KeyboardInput 发键事件 + 字符。
+//
+// MC 26.3（SDL3）：SDL 3.4 有 GCKeyboard 时自己送每个硬件键（SDL_HasKeyboard），
+// 聊天栏打开时 SDL 的隐藏 UITextField 自己产生文字。启动器这时既不发键事件也不发
+// 字符，否则 MC 每个键收到两份：Esc 打开暂停又立刻关掉（抓取 1->0->1，指针浮在
+// 画面上、视角不动），聊天首字母 "qQ"，Backspace 一下删 3 个。
+// 6.0.2-6.0.5 用 findSDL_uikitview 判断 SDL 是否就绪，但它把 JVM 启动期（libSDL3
+// 还没加载）那一次查找失败 dispatch_once 缓存了一整局（latestlog 13 每次都是
+// sdlView=0），所以门控从未生效。现在直接问 SDL 自己的状态。
+//
+// 也不再把 UIPress 转发给 SDL_uikitview：有 GCKeyboard 时它什么都不送；没有时它在
+// 自己文本框聚焦时本来就在响应链上；转发还曾在聊天里无限递归（"g" x700 后静默崩溃）。
+//
+// HID usage -> 这个键的 down 由谁发出（ame_keyOwner，定义在文件顶部）：
+// 1 = 启动器 KeyboardInput，2 = SDL 自己。抬起时只由发出 down 的一方发 up。
+
+// [PTR-ESC] 和原版 Amethyst 一样，游戏界面自己消化 Esc，不交给 super。原版是「KeyboardInput
+// 处理了就不调 super」；这个分支为 #106 改成永远调 super，于是 Esc 一路冒泡到 UIApplication：
+// 每次都发 UIUnhandledMenuButtonAction 给 SpringBoard（iPad 日志 20:55–20:58 共 22 次，
+// SpringBoard 记 "Dropping unhandled action"）。只拦 Esc，其它键照旧调 super（#106 不受影响：
+// 这里是响应链末端的 VC，聚焦的文本框早已先拿到这个 press）。
+static NSSet<UIPress *> *ame_pressesForSuper(NSSet<UIPress *> *presses) {
+    return [presses objectsPassingTest:^BOOL(UIPress *p, BOOL *stop) {
+        return !(p.key != nil && p.key.keyCode == UIKeyboardHIDUsageKeyboardEscape);
+    }];
+}
+
+static void ame_logKeyGate(BOOL sdlPath, BOOL sdlKeys, BOOL textActive, BOOL sdlFieldFR,
+                           BOOL anyFieldFR, BOOL keyEvents, BOOL chars) {
+    static int s_last = -1;
+    int packed = (sdlPath ? 1 : 0) | (sdlKeys ? 2 : 0) | (textActive ? 4 : 0) | (sdlFieldFR ? 8 : 0) |
+                 (anyFieldFR ? 16 : 0) | (keyEvents ? 32 : 0) | (chars ? 64 : 0);
+    if (packed == s_last) return;
+    s_last = packed;
+    NSLog(@"[KB-GATE] sdlPath=%d sdlOwnsKeys=%d textInputActive=%d sdlTextFieldFR=%d textFieldFR=%d "
+          @"-> launcher keyEvents=%d chars=%d",
+          sdlPath, sdlKeys, textActive, sdlFieldFR, anyFieldFR, keyEvents, chars);
+}
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    for (UIPress *press in presses) {
-        if (press.key != nil) {
-            [KeyboardInput sendKeyEvent:press.key down:YES];
-        }
+    BOOL sdlPath = CallbackBridge_isSDLInputPath();
+    BOOL keyEvents = YES;
+    BOOL chars = YES;
+    if (sdlPath) {
+        BOOL sdlKeys = CallbackBridge_sdlOwnsHardwareKeyboard();
+        BOOL sdlFieldFR = Amethyst_SDLTextFieldIsFirstResponder();
+        BOOL anyFieldFR = sdlFieldFR || ame_textFieldHasKeyboardFocus();
+        BOOL textActive = CallbackBridge_sdlTextInputActive();
+        // SDL 自己造键：有 GCKeyboard 时经 GCKeyboard；没有时经 SDL_uikitview（其文本框
+        // 聚焦时它就在响应链上，会收到这个 UIPress）。
+        keyEvents = !sdlKeys && !sdlFieldFR;
+        // 聚焦的文本框（SDL 的或启动器的 TrackedTextField）自己出文字；MC 只在文本输入
+        // 开着时收文字。两者都不满足的罕见情况下才由启动器补字符。
+        chars = textActive && !anyFieldFR;
+        ame_logKeyGate(sdlPath, sdlKeys, textActive, sdlFieldFR, anyFieldFR, keyEvents, chars);
     }
-    // Forward to SDL view for MC 26.3 (SDL3 input)
-    UIView *sdlView = findSDL_uikitview(self.view);
-    if (sdlView) [sdlView pressesBegan:presses withEvent:event];
+    for (UIPress *press in presses) {
+        if (press.key == nil) continue;
+        NSUInteger hid = (NSUInteger)press.key.keyCode;
+        if (hid == UIKeyboardHIDUsageKeyboardEscape) {
+            // [KB-ESC] 与 sdl3_hook.m 的 "[KB-ESC] MC got Escape" 配对：每次物理按键应当
+            // 恰好一条 MC DOWN（which=GCKeyboard id）。
+            static unsigned long s_escPresses = 0;
+            if (++s_escPresses <= 40 || s_escPresses % 20 == 0) {
+                NSLog(@"[KB-ESC] UIKit delivered Escape press #%lu (sdlPath=%d launcherKeyEvents=%d isGrabbing=%d)",
+                      s_escPresses, sdlPath, keyEvents, (int)isGrabbing);
+            }
+        }
+        if (hid < sizeof(ame_keyOwner)) ame_keyOwner[hid] = keyEvents ? 1 : 2;
+        // SDL 路径的字符兜底不带 Cmd/Ctrl 组合（Cmd+V 不该再打出一个 "v"）。
+        BOOL pressChars = chars &&
+            (!sdlPath || !(press.key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl)));
+        [KeyboardInput sendKeyEvent:press.key down:YES keyEvents:keyEvents chars:pressChars];
+    }
     // Always call super so that inputTextField (UITextInput) can receive
     // key events for text input (e.g., Minecraft chat).
     // ★ [KB-SPACE] 别在这里改回「已处理就跳过 super」:#106 键盘崩溃正是跳过 super
     //   打断响应链造成的。空格误开设置浮球的问题改由「UI 侧不可聚焦」从源头解决
     //   (GameMenuOverlayView.menuButton / ControlButton 的 canBecomeFocused=NO,
     //    外加下面 shouldUpdateFocusInContext: 的浮层级护栏),与本处 super 解耦。
-    [super pressesBegan:presses withEvent:event];
+    // [PTR-ESC] Esc 除外，见 ame_pressesForSuper。
+    NSSet<UIPress *> *forSuper = ame_pressesForSuper(presses);
+    if (forSuper.count > 0) [super pressesBegan:forSuper withEvent:event];
+}
+
+// 只给启动器自己发出 down 的键补 up；SDL 拥有的键由 SDL 发 up。
+- (void)ame_releasePresses:(NSSet<UIPress *> *)presses {
+    BOOL sdlPath = CallbackBridge_isSDLInputPath();
+    for (UIPress *press in presses) {
+        if (press.key == nil) continue;
+        NSUInteger hid = (NSUInteger)press.key.keyCode;
+        uint8_t owner = hid < sizeof(ame_keyOwner) ? ame_keyOwner[hid] : 0;
+        if (hid < sizeof(ame_keyOwner)) ame_keyOwner[hid] = 0;
+        BOOL sendUp = owner == 1 || (owner == 0 && !sdlPath);
+        [KeyboardInput sendKeyEvent:press.key down:NO keyEvents:sendUp chars:NO];
+    }
 }
 
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    for (UIPress *press in presses) {
-        if (press.key != nil) {
-            [KeyboardInput sendKeyEvent:press.key down:NO];
-        }
-    }
-    // Forward to SDL view for MC 26.3 (SDL3 input)
-    UIView *sdlView = findSDL_uikitview(self.view);
-    if (sdlView) [sdlView pressesEnded:presses withEvent:event];
+    [self ame_releasePresses:presses];
     // Always call super so that inputTextField (UITextInput) can receive
-    // key-up events properly.
-    [super pressesEnded:presses withEvent:event];
+    // key-up events properly. [PTR-ESC] Esc excluded, see ame_pressesForSuper.
+    NSSet<UIPress *> *forSuper = ame_pressesForSuper(presses);
+    if (forSuper.count > 0) [super pressesEnded:forSuper withEvent:event];
+}
+
+- (void)pressesChanged:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    NSSet<UIPress *> *forSuper = ame_pressesForSuper(presses);
+    if (forSuper.count > 0) [super pressesChanged:forSuper withEvent:event];
+}
+
+// 以前没有覆写：系统取消按键（切到后台、键盘断开、焦点切换）时启动器发出的 down
+// 永远不会抬起（GLFW 时代表现为一直往前走）。
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self ame_releasePresses:presses];
+    NSSet<UIPress *> *forSuper = ame_pressesForSuper(presses);
+    if (forSuper.count > 0) [super pressesCancelled:forSuper withEvent:event];
 }
 
 #pragma mark - ★ [KB-SPACE] 键盘焦点护栏（游戏 VC 级）
@@ -2460,6 +2739,8 @@ static btRawAXFunc btRawAXGet(void) {
 }
 
 - (BOOL)prefersPointerLocked {
+    if (ame_ptrLockForceOff) return NO;   // [PTR-LOCK] momentary NO -> YES edge, see ame_schedulePointerRelockCheck
+    if (ame_ptrEscReleased) return NO;    // [PTR-ESC] app-side release after an Esc MC ignored
     return GCMouse.mice.count > 0 && (isGrabbing || virtualMouseEnabled);
 }
 
@@ -2946,9 +3227,11 @@ static NSMutableDictionary *s_touchToFingerIdMap = nil;
 
 // Find the embedded SDL_uikitview (MC 26.3 uses SDL3 for input).
 static UIView *findSDL_uikitview(UIView *root) {
+    // 只缓存成功的查找：首次调用可能早于 libSDL3 加载（JVM 启动期按键、Task52 早期
+    // 执法），6.0.5 及以前用 dispatch_once 把那次的 nil 缓存了一整局，之后的 SDL
+    // 呈现执法（Task52 z 序 / 透明）和键盘门控全部静默失效（latestlog 13: sdl=0x0）。
     static Class sdlCls = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ sdlCls = NSClassFromString(@"SDL_uikitview"); });
+    if (!sdlCls) sdlCls = NSClassFromString(@"SDL_uikitview");
     if (!sdlCls) return nil;
     if ([root isKindOfClass:sdlCls]) return root;
     for (UIView *sub in root.subviews) {

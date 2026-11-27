@@ -247,6 +247,7 @@ public class PojavLauncher {
                 // 选择"默认"时移除 options.txt 中的 graphicsApi 行，
                 // 让 MC 26.2+ 使用其内部默认行为（不读取此字段）
                 MCOptionUtils.remove("graphicsApi");
+                MCOptionUtils.remove("preferredGraphicsBackend");
                 System.out.println("[PojavLauncher] MC 26.2+ graphicsApi cleared (default)");
             } else {
                 String normalized;
@@ -258,6 +259,13 @@ public class PojavLauncher {
                     normalized = graphicsApi.toLowerCase();
                 }
                 MCOptionUtils.set("graphicsApi", normalized);
+                // MC 26.3 改名为 preferredGraphicsBackend:"opengl"|"vulkan"|"default"（字符串带引号），
+                // 不再读取 graphicsApi。Iris 也按这个键判断是否走 Vulkan 分支的 mixin，
+                // 两边不一致时 Iris 会按 OpenGL 处理实际跑在 Vulkan 上的游戏。
+                if ("prefer_opengl".equals(normalized) || "prefer_vulkan".equals(normalized)) {
+                    MCOptionUtils.set("preferredGraphicsBackend",
+                            "\"" + normalized.substring("prefer_".length()) + "\"");
+                }
                 System.out.println("[PojavLauncher] MC 26.2+ graphicsApi set to " + normalized);
             }
             MCOptionUtils.save();

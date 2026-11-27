@@ -107,6 +107,59 @@ inline bool containsMobileGLDev(const std::string& str) {
     return str.find("MobileGL-Dev") != std::string::npos;
 }
 
+
+#include <cstdlib>
+#include <string>
+// Amethyst iOS: iOS 上 SFPEW 对外上报的 desktop GL / GLSL 级别覆盖开关。
+//
+// 背景（两份实测日志 + 源码行为，非推断）：
+//   安卓 FCL「SFPEW + MobileGlues 开 BSL 光影」实测通过：后端自述
+//   "4.0.0 MobileGlues 1.3.5"，SFPEW 据此上报 "4.0 SFPEW ... (4.0.0
+//   MobileGlues 1.3.5)"，OptiFine 解析出 MC_GLSL_VERSION 400，光影正常。
+//   iOS「SFPEW + MobileGL-gles」实测黑屏：MobileGL-gles 自述
+//   "4.6.0 MobileGL 26.09-dev, Direct (OpenGL ES) Backend"，SFPEW 照 4.6 上报，
+//   OptiFine 解析出 MC_GLSL_VERSION 460；BSL v10 在 460 分支里生成 texture(...)
+//   函数调用，而文件头仍是 "#version 120" 且声明了 uniform sampler2D texture;
+//   —— GLSL 120 里 texture 不是内建函数，glslang 直接报
+//   "'texture' : can't use function syntax on variable"，转译失败 -> 回退原码 ->
+//   原码同样编译失败 -> program 链接失败 -> 光影黑屏。
+//
+// 把上报级别拉回已验证可行的 400 档即可绕开该矛盾：OptiFine 走 120 分支生成，
+// 不再产出与同名 sampler 冲突的 texture() 调用。
+// 不设环境变量时行为与上游逐字一致（无覆盖）。
+//   AMETHYST_SFPEW_GL_VERSION=40     -> 上报 GL 4.0 / GLSL 4.00（安卓实测可行档）
+//   AMETHYST_SFPEW_GL_VERSION=4.0    同上；46 / 4.6 / 330 / 3.30 同理。
+static void sfpewIosApplyGlVersionOverride(int* major, int* minor) {
+    if (major == nullptr || minor == nullptr) return;
+    const char* v = std::getenv("AMETHYST_SFPEW_GL_VERSION");
+    if (v == nullptr || v[0] == '\0') return;
+    const std::string s(v);
+    const size_t dot = s.find('.');
+    int a = 0, b = 0;
+    try {
+        if (dot == std::string::npos) {
+            if (s.size() >= 3) {
+                a = std::stoi(s.substr(0, s.size() - 2));
+                b = std::stoi(s.substr(s.size() - 2));
+            } else if (s.size() == 2) {
+                a = std::stoi(s.substr(0, 1));
+                b = std::stoi(s.substr(1));
+            } else {
+                return;
+            }
+        } else {
+            a = std::stoi(s.substr(0, dot));
+            const std::string rest = s.substr(dot + 1);
+            b = rest.empty() ? 0 : std::stoi(rest);
+        }
+    } catch (...) {
+        return;
+    }
+    if (a <= 0) return;
+    *major = a;
+    *minor = b;
+}
+
 const GLubyte* glGetString(GLenum name) {
     if (!sfpewEnsureBackend() || g_glFuncs.glGetString == nullptr) return nullptr;
 
@@ -121,6 +174,7 @@ const GLubyte* glGetString(GLenum name) {
             if (!backend) return nullptr;
             int major = 0, minor = 0;
             if (sfpewDesktopGLVersion(&major, &minor)) {
+                sfpewIosApplyGlVersionOverride(&major, &minor);
                 // Desktop-parseable level first, then who is answering and
                 // out of which build, backend identity last.
                 cachedVersionString = std::to_string(major) + "." + std::to_string(minor) + " " +
@@ -131,8 +185,22 @@ const GLubyte* glGetString(GLenum name) {
                 // first and the wrapper appends itself - with the commit,
                 // same as above: which build answered is the question a
                 // report has to be able to settle either way.
-                cachedVersionString = std::string((const char*)backend) + " (with " +
-                                      kSfpewProjectFullName + " " + sfpewVersionAndCommit() + ")";
+                //
+                // iOS: 覆盖开关必须在本分支也生效。MobileGL-gles 的自述串里
+                // "OpenGL ES" 后接右括号，sfpewDesktopGLVersion()（带尾随空格匹配）
+                // 判它为 desktop 后端并返回 false，走的正是本 else 分支 ——
+                // 上面 if 分支里的覆盖对它永远是死代码。
+                // 覆盖生效时改用「可解析级别在前」的同一格式，保证 GL_VERSION 与
+                // GL_SHADING_LANGUAGE_VERSION 成对。
+                sfpewIosApplyGlVersionOverride(&major, &minor);
+                if (major > 0) {
+                    cachedVersionString = std::to_string(major) + "." + std::to_string(minor) + " " +
+                                          kSfpewProjectName + " " + sfpewVersionAndCommit() + " (" +
+                                          (const char*)backend + ")";
+                } else {
+                    cachedVersionString = std::string((const char*)backend) + " (with " +
+                                          kSfpewProjectFullName + " " + sfpewVersionAndCommit() + ")";
+                }
             }
         }
         return (const GLubyte*)cachedVersionString.c_str();
@@ -144,13 +212,22 @@ const GLubyte* glGetString(GLenum name) {
         if (cachedGlslString.empty()) {
             int major = 0, minor = 0;
             if (sfpewDesktopGLVersion(&major, &minor)) {
+                sfpewIosApplyGlVersionOverride(&major, &minor);
                 const GLubyte* backend = g_glFuncs.glGetString(GL_SHADING_LANGUAGE_VERSION);
                 cachedGlslString = std::to_string(major) + "." + std::to_string(minor) +
                                    "0 SFPEW (" + (backend ? (const char*)backend : "") + ")";
             } else {
-                const GLubyte* backend = g_glFuncs.glGetString(GL_SHADING_LANGUAGE_VERSION);
-                if (!backend) return nullptr;
-                cachedGlslString = (const char*)backend;
+                // iOS: 同上，MobileGL-gles 走本分支，覆盖必须在此生效。
+                sfpewIosApplyGlVersionOverride(&major, &minor);
+                if (major > 0) {
+                    const GLubyte* be = g_glFuncs.glGetString(GL_SHADING_LANGUAGE_VERSION);
+                    cachedGlslString = std::to_string(major) + "." + std::to_string(minor) +
+                                       "0 SFPEW (" + (be ? (const char*)be : "") + ")";
+                } else {
+                    const GLubyte* backend = g_glFuncs.glGetString(GL_SHADING_LANGUAGE_VERSION);
+                    if (!backend) return nullptr;
+                    cachedGlslString = (const char*)backend;
+                }
             }
         }
         return (const GLubyte*)cachedGlslString.c_str();

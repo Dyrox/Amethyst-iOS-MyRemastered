@@ -105,6 +105,11 @@ public:
     GLsizei width;
     GLsizei height;
     GLsizei depth;
+    // Non-zero when an allocation-only call asked for a format GLES cannot render
+    // to and the level was created with a renderable substitute instead (see
+    // mg_promote_render_target_format). `format` then holds the substitute's
+    // client format, and glTexSubImage2D widens uploads to it.
+    GLenum promoted_from = 0;
 };
 
 // How many texture units this layer can actually track. Anything the driver

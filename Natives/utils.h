@@ -483,6 +483,14 @@ void CallbackBridge_nativeSendScreenSize(int width, int height);
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset);
 void CallbackBridge_sendKeycode(int keycode, jchar keychar, int scancode, int modifiers, BOOL isDown);
 void CallbackBridge_pauseGameIfNeed();
+// [KB-GATE] MC 26.3（SDL3）硬件键盘归属，实现见 input_bridge_v3.m。主线程调用。
+BOOL CallbackBridge_isSDLInputPath(void);           // 键事件走 SDL Path B（GLFW 回调未注册）
+BOOL CallbackBridge_sdlOwnsHardwareKeyboard(void);  // SDL_HasKeyboard()：SDL 自己经 GCKeyboard 送键
+BOOL CallbackBridge_sdlTextInputActive(void);       // MC 打开了文本输入（聊天栏等）
+void CallbackBridge_sdlResetKeyboard(void);         // 键盘断开：SDL_ResetKeyboard 释放按住的键
+BOOL CallbackBridge_isLauncherTextPtr(const void *p);
+// sdl3_hook.m：SDL 隐藏文本框是否是 first responder（主线程调用）。
+BOOL Amethyst_SDLTextFieldIsFirstResponder(void);
 // issue #27 修复（参照 FCL commit 08c0716）：物理键盘 modifier 同步
 // 显式同步 MC 1.21.9+ 内部的 InputConstants modifier 缓存。
 // 由 KeyboardInput.m 在物理键盘按下/释放事件中调用。

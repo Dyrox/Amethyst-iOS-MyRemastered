@@ -919,6 +919,118 @@ GLAPI GLAPIENTRY void glSamplerParameterfARB(GLuint sampler, GLenum pname, GLflo
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Render-target format promotion
+//
+// Desktop GL 4.x makes every sized colour format colour-renderable; GLES 3.0
+// does not. On ES the three-channel 16/32-bit and float formats (RGB16, RGB16F,
+// RGB32F, RGB9_E5) are never renderable, the SNORM formats need
+// GL_EXT_render_snorm (which still excludes RGB8_SNORM), and the float formats
+// need GL_EXT_color_buffer_float / _half_float before ES 3.2. Shader packs ask for
+// exactly these: Complementary Reimagined/Unbound r5.10 declare
+// colortex1Format = RGB8_SNORM, colortex2Format = RGB16F, colortex14Format = RGB16.
+// Iris allocates them with glTexImage2D(..., NULL), attaches them, and the
+// framebuffer comes back GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT (36054) --
+// "Unexpected error while creating framebuffer: Draw buffers [0, 1]" on an
+// iPad Pro M5 (ANGLE Metal, ES 3.0), shaders disabled.
+//
+// Desktop drivers already store these in a wider format internally; this does
+// the same, choosing the closest format the driver can render to. Only
+// allocation-only calls are promoted (a NULL glTexImage* or glTexStorage*): the
+// substitute needs a different client format/type, which bytes carried by the
+// call would not match. Later glTexSubImage2D uploads are widened to the
+// substitute's channel count (see TextureObject::promoted_from).
+// ---------------------------------------------------------------------------
+static bool mg_es32_or_later() {
+    return g_gles_caps.major > 3 || (g_gles_caps.major == 3 && g_gles_caps.minor >= 2);
+}
+
+static bool mg_promote_render_target_format(GLenum* internal_format, GLenum* format, GLenum* type) {
+    const bool f32 = g_gles_caps.GL_EXT_color_buffer_float || mg_es32_or_later();
+    const bool f16 = f32 || g_gles_caps.GL_EXT_color_buffer_half_float;
+    const bool snorm = g_gles_caps.GL_EXT_render_snorm;
+    const bool norm16 = g_gles_caps.GL_EXT_texture_norm16;
+
+    const GLenum from = *internal_format;
+    GLenum to = 0, fmt = GL_RGBA, ty = GL_HALF_FLOAT;
+    switch (from) {
+    // Signed normalized. Kept signed where the driver can render SNORM, otherwise
+    // half float, which holds [-1, 1] at better precision than 8-bit SNORM.
+    case GL_RGB8_SNORM: // never renderable on ES, not even with EXT_render_snorm
+        if (snorm) {
+            to = GL_RGBA8_SNORM;
+            ty = GL_BYTE;
+        } else if (f16) {
+            to = GL_RGBA16F;
+        }
+        break;
+    case GL_RGBA8_SNORM:
+        if (!snorm && f16) to = GL_RGBA16F;
+        break;
+    case GL_RG8_SNORM:
+        if (!snorm && f16) {
+            to = GL_RG16F;
+            fmt = GL_RG;
+        }
+        break;
+    case GL_R8_SNORM:
+        if (!snorm && f16) {
+            to = GL_R16F;
+            fmt = GL_RED;
+        }
+        break;
+    // Three-channel formats: never renderable on ES; widen to four channels.
+    case GL_RGB16F:
+        if (f16) to = GL_RGBA16F;
+        break;
+    case GL_RGB32F:
+        if (f32) {
+            to = GL_RGBA32F;
+            ty = GL_FLOAT;
+        } else if (f16) {
+            to = GL_RGBA16F;
+        }
+        break;
+    case GL_RGB16:
+        if (norm16) {
+            to = GL_RGBA16; // == GL_RGBA16_EXT, renderable under EXT_texture_norm16
+            ty = GL_UNSIGNED_SHORT;
+        } else if (f16) {
+            to = GL_RGBA16F;
+        }
+        break;
+    case GL_RGB9_E5:
+        if (f16) to = GL_RGBA16F;
+        break;
+    case GL_R11F_G11F_B10F: // renderable only with EXT_color_buffer_float / ES 3.2
+        if (!f32 && f16) to = GL_RGBA16F;
+        break;
+    default:
+        break;
+    }
+    if (to == 0) return false;
+
+    // One line per distinct source format, so a shader pack's buffer table shows
+    // up in the log once rather than every resize.
+    static GLenum logged[16];
+    static int logged_n = 0;
+    bool seen = false;
+    for (int i = 0; i < logged_n; i++) seen |= (logged[i] == from);
+    if (!seen && logged_n < 16) {
+        logged[logged_n++] = from;
+        LOG_W_FORCE("[MG] render target %s is not colour-renderable on GLES; allocating %s "
+                    "(render_snorm=%d color_buffer_float=%d half_float=%d norm16=%d es=%d.%d)",
+                    glEnumToString(from), glEnumToString(to), (int)snorm,
+                    (int)g_gles_caps.GL_EXT_color_buffer_float, (int)g_gles_caps.GL_EXT_color_buffer_half_float,
+                    (int)norm16, g_gles_caps.major, g_gles_caps.minor)
+    }
+
+    *internal_format = to;
+    if (format) *format = fmt;
+    if (type) *type = ty;
+    return true;
+}
+
 // Inline mapping for various internal formats to format and type.
 //
 // has_data says whether this call carries bytes for `type` to describe -- the
@@ -1344,7 +1456,11 @@ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
     // from the conversion, which is the one thing that knows what the bytes are.
     // An allocation has no bytes to describe, so there both are adopted.
     GLenum want_if = static_cast<GLenum>(internalFormat), want_fmt = format, want_type = type;
-    internal_convert(&want_if, &want_type, &want_fmt, mg_upload_has_data(pixels));
+    const bool upload_has_data = mg_upload_has_data(pixels);
+    GLenum promoted_from = 0;
+    if (!upload_has_data && mg_promote_render_target_format(&want_if, &want_fmt, &want_type))
+        promoted_from = static_cast<GLenum>(internalFormat);
+    internal_convert(&want_if, &want_type, &want_fmt, upload_has_data);
     internalFormat = static_cast<GLint>(want_if);
 
     mg_upload_fix_t fix(width, height, 1, format, type, pixels, want_fmt, /*three_d=*/false);
@@ -1391,6 +1507,7 @@ void glTexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei widt
     tex->swizzle_param[3] = GL_ALPHA;
 
     tex->format = format;
+    tex->promoted_from = promoted_from;
 
     GLES.glTexImage2D(target, level, internalFormat, width, height, border, format, type, fix.pixels);
 
@@ -1544,12 +1661,21 @@ void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalFormat, GLsize
           "%d, height: %d",
           target, levels, internalFormat, width, height)
 
+    // Storage is allocation-only by definition; see mg_promote_render_target_format.
+    GLenum promoted_from = 0, promoted_fmt = 0, promoted_type = 0;
+    {
+        const GLenum requested = internalFormat;
+        if (mg_promote_render_target_format(&internalFormat, &promoted_fmt, &promoted_type))
+            promoted_from = requested;
+    }
     internal_convert(&internalFormat, nullptr, nullptr, /*has_data=*/false);
     GLES.glTexStorage2D(target, levels, internalFormat, width, height);
 
     GET_TEXTURE_OBJECT(target);
     tex->target = ConvertGLEnumToTextureTarget(target);
     tex->internal_format = internalFormat;
+    tex->promoted_from = promoted_from;
+    if (promoted_from != 0) tex->format = promoted_fmt;
     tex->width = width;
     tex->height = height;
     tex->depth = 1;
@@ -1989,7 +2115,20 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
     // code set a texture swizzle here instead -- sampling state, permanently
     // changed as a side effect of an upload, wrong the moment the application
     // uploads RGBA to the same texture, renders into it, or swizzles it itself.
-    mg_upload_fix_t fix(width, height, 1, format, type, pixels, /*want_format=*/0, /*three_d=*/false);
+    //
+    // A level allocated with a promoted (wider) format no longer accepts the
+    // application's original client format, e.g. GL_RGB into what is now
+    // GL_RGBA16F; widen the upload to the substitute's channel count. See
+    // mg_promote_render_target_format.
+    GLenum want_format = 0;
+    // UNKNWON sits past TEXTURES_COUNT, so it must not reach the slot array.
+    if (ConvertGLEnumToTextureTarget(target) != TextureTarget::UNKNWON) {
+        if (const TextureObject* bound = mgGetTexObjectByTarget(target)) {
+            if (bound->promoted_from != 0 && bound->format != 0 && format != bound->format)
+                want_format = bound->format;
+        }
+    }
+    mg_upload_fix_t fix(width, height, 1, format, type, pixels, want_format, /*three_d=*/false);
     // A dropped conversion leaves pixels null, and glTexSubImage2D has no
     // allocate-only form: with the unpack buffer unbound the driver would read
     // client memory from address zero.

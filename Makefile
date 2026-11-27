@@ -9,7 +9,7 @@ OUTPUTDIR   := $(SOURCEDIR)/artifacts
 WORKINGDIR  := $(SOURCEDIR)/Natives/build
 DETECTPLAT  := $(shell uname -s)
 DETECTARCH  := $(shell uname -m)
-VERSION     := 6.0.0
+VERSION     := 6.0.9
 BRANCH      := $(shell git branch --show-current)
 COMMIT      := $(shell git log --oneline | sed '2,10000000d' | cut -b 1-7)
 PLATFORM    ?= 2
@@ -200,7 +200,9 @@ METHOD_DIRCHECK   = \
 # https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h
 # TODO: Change Info.plist for visionOS 1.0
 METHOD_CHANGE_PLAT = \
-	if [ '$(1)' != '11' ] && [ '$(1)' != '12' ]; then \
+	if [ '$(1)' = '2' ] && vtool -arch arm64 -show-build "$(2)" | grep -Eq 'platform +IOS$$'; then \
+        :; \
+    elif [ '$(1)' != '11' ] && [ '$(1)' != '12' ]; then \
 		vtool -arch arm64 -set-build-version $(1) 14.0 26.2 -replace -output $(2) $(2); \
 		ldid -S -M $(2); \
 	else \
@@ -1169,6 +1171,9 @@ payload: native dep_mg dep_shader_shims dep_openal_shim dep_angle_freeze dep_sdl
 	# 这个假设在同步 Ynnyny 顶层 dylib 时被打破。
 	$(call METHOD_MACHO,$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app,$(call METHOD_CHANGE_PLAT,$(PLATFORM),$$file)); \
 	$(call METHOD_MACHO,$(OUTPUTDIR)/java_runtimes,$(call METHOD_CHANGE_PLAT,$(PLATFORM),$$file));
+ifeq ($(DETECTPLAT)-$(PLATFORM)-$(filter 1,$(TROLLSTORE_JIT_ENT)),Darwin-2-)
+	python3 scripts/sign_ios_payload.py "$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app" entitlements.sideload.xml
+endif
 	echo '[Amethyst v$(VERSION)] payload - end'
 
 deploy:
