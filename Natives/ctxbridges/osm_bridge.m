@@ -108,6 +108,16 @@ void osm_swap_buffers() {
     handle.glFinish(); // this will force osmesa to write the last rendered image into the buffer
     uint64_t t1 = mach_absolute_time();
 
+    // A gap of over a second means the render thread was held (app in background,
+    // [GPU-BG] in main_hook.m): start a fresh measuring window instead of
+    // folding the pause into the averages.
+    if (g_osmLastSwap != 0 && osm_ticks_to_ms(t1 - g_osmLastSwap) > 1000.0) {
+        g_osmFrames = g_osmPresents = g_osmSkipped = 0;
+        g_osmFrameTicks = g_osmFinishTicks = 0;
+        atomic_store(&g_osmPresentTicks, 0);
+        g_osmLastSwap = 0;
+    }
+
     if (g_osmLastSwap != 0) {
         g_osmFrameTicks += t1 - g_osmLastSwap;
         g_osmFinishTicks += t1 - t0;

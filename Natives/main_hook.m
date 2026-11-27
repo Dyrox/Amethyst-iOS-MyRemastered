@@ -930,6 +930,142 @@ static PFN_zkCmdDrawIndexedIndirectCount g_real_vkCmdDrawIndexedIndirectCount = 
 static PFN_zkDestroyPipeline g_real_vkDestroyPipeline = NULL;
 
 // ============================================================================
+// [GPU-BG] 后台 GPU 提交闸门（仅 Zink）
+//
+// 现象（latestlog 14，12:42）：切出 MC 再切回来，画面冻结 0 fps。
+// 因果链：
+//   1. Task56 故意吞掉 SDL 的 MINIMIZED，MC 不知道自己进了后台，渲染线程照常每帧提交。
+//   2. 进后台约 1.8 s 后 iOS 收回 GPU 权限，Metal 拒绝命令缓冲：
+//      "execution failed (code 7): Insufficient Permission (to submit GPU work from background)"
+//      即 MTLCommandBufferErrorNotPermitted。
+//   3. MoltenVK 对 code 7 直接把【物理设备】标记为丢失（MVK_CONFIG_RESUME_LOST_DEVICE 管不到这种），
+//      Zink 打出 "DEVICE LOST!"，下一次 glFinish 在 zink_screen_check_last_finished 断言 (check_id)，
+//      hooked___assert_rtn 把渲染线程停在那里 —— 回到前台后渲染线程永远不再返回。
+// 设备丢失后无法恢复，只能不让它发生：
+//   · 主线程在 didEnterBackground（同步，queue:nil）关闸，最多等 1 s 让正在提交的调用返回；
+//   · 关闸期间任何线程（渲染线程 / Zink flush 线程）进 vkQueueSubmit* 都原地阻塞，
+//     它手里那一批命令原样保留，willEnterForeground / didBecomeActive 开闸后照常提交，
+//     这一帧接着跑完，不丢状态；
+//   · libOSMesa 不直接链接任何 vk 符号（nm -u 为空），全部经 vkGetDeviceProcAddr 取得，
+//     所以在下面两个 ProcAddr 包装里换成闸门版即可覆盖所有提交路径。
+// 闸门逻辑在 ame_gpu_gate.h（纯 pthread），宿主机测试：scripts/test_gpu_gate.c。
+// ============================================================================
+#include "ame_gpu_gate.h"
+
+// vkQueueSubmit / vkQueueSubmit2(KHR) / vkQueueBindSparse 签名一致：
+// (VkQueue, uint32_t count, const Info *infos, VkFence fence)
+typedef VkZResult (*PFN_zkQueueSubmitLike)(void *queue, uint32_t count, const void *infos, uint64_t fence);
+
+static ame_gpu_gate_t g_gpuBgGate = AME_GPU_GATE_INITIALIZER;
+static PFN_zkQueueSubmitLike g_real_vkQueueSubmit = NULL;
+static PFN_zkQueueSubmitLike g_real_vkQueueSubmit2 = NULL;
+static PFN_zkQueueSubmitLike g_real_vkQueueSubmit2KHR = NULL;
+static PFN_zkQueueSubmitLike g_real_vkQueueBindSparse = NULL;
+
+static double ame_gpuBgNowMs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static void ame_gpuBgReopen(const char *why) {
+    if (ame_gpu_gate_open(&g_gpuBgGate)) {
+        NSLog(@"[GPU-BG] %s -> Vulkan submissions resumed (%lu submission(s) were held)",
+              why, ame_gpu_gate_held(&g_gpuBgGate));
+    }
+}
+
+// 提交线程被挡超过 3 s 时调用（不持锁）：让主线程复核一次，防止漏掉回前台通知导致永久卡住。
+static void ame_gpuBgRecheck(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
+            ame_gpuBgReopen("recheck: app is no longer in background");
+        }
+    });
+}
+
+static void ame_gpuBgInstallObservers(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        // queue:nil = 在发通知的主线程上同步执行：本 block 返回之前 UIKit 不会继续后台流程。
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *n) {
+            double t0 = ame_gpuBgNowMs();
+            int left = ame_gpu_gate_close(&g_gpuBgGate, 1000);
+            NSLog(@"[GPU-BG] app entered background -> Vulkan submissions held (%s, waited %.1f ms)",
+                  left == 0 ? "nothing in flight" : "a submission is STILL in flight after 1 s",
+                  ame_gpuBgNowMs() - t0);
+        }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *n) { ame_gpuBgReopen("willEnterForeground"); }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *n) { ame_gpuBgReopen("didBecomeActive"); }];
+        NSLog(@"[GPU-BG] background submission gate armed (Zink)");
+    });
+}
+
+// 返回 YES 表示已登记 inflight（调用方提交后必须 leave）。
+static BOOL ame_gpuBgEnter(const char *fn) {
+    // 主线程从不提交（Zink 只在渲染线程 / flush 线程提交）；万一发生也不能在主线程阻塞——
+    // 开闸通知就在主线程上，阻塞即死锁。
+    if (pthread_main_np()) return NO;
+    double t0 = ame_gpuBgNowMs();
+    if (ame_gpu_gate_enter(&g_gpuBgGate, 3000, ame_gpuBgRecheck)) {
+        static atomic_int s_held = 0;
+        int n = atomic_fetch_add(&s_held, 1) + 1;
+        if (n <= 20) {
+            NSLog(@"[GPU-BG] %s held %.2f s while the app was in background, now submitted (#%d)",
+                  fn, (ame_gpuBgNowMs() - t0) / 1000.0, n);
+        }
+    }
+    return YES;
+}
+
+#define AME_GPU_BG_GATED(name)                                                              \
+    static VkZResult amethyst_##name(void *queue, uint32_t count, const void *infos,        \
+                                     uint64_t fence) {                                      \
+        BOOL entered = ame_gpuBgEnter(#name);                                               \
+        VkZResult r = g_real_##name(queue, count, infos, fence);                            \
+        if (entered) ame_gpu_gate_leave(&g_gpuBgGate);                                      \
+        return r;                                                                           \
+    }
+AME_GPU_BG_GATED(vkQueueSubmit)
+AME_GPU_BG_GATED(vkQueueSubmit2)
+AME_GPU_BG_GATED(vkQueueSubmit2KHR)
+AME_GPU_BG_GATED(vkQueueBindSparse)
+#undef AME_GPU_BG_GATED
+
+typedef struct {
+    const char *name;
+    PFN_zkQueueSubmitLike *real;
+    PFN_zkQueueSubmitLike hook;
+} ame_gpuBgFn;
+
+static ame_gpuBgFn g_gpuBgFns[] = {
+    {"vkQueueSubmit", &g_real_vkQueueSubmit, amethyst_vkQueueSubmit},
+    {"vkQueueSubmit2", &g_real_vkQueueSubmit2, amethyst_vkQueueSubmit2},
+    {"vkQueueSubmit2KHR", &g_real_vkQueueSubmit2KHR, amethyst_vkQueueSubmit2KHR},
+    {"vkQueueBindSparse", &g_real_vkQueueBindSparse, amethyst_vkQueueBindSparse},
+};
+
+static ame_gpuBgFn *ame_gpuBgFind(const char *pName) {
+    for (size_t i = 0; i < sizeof(g_gpuBgFns) / sizeof(g_gpuBgFns[0]); i++) {
+        if (strcmp(pName, g_gpuBgFns[i].name) == 0) return &g_gpuBgFns[i];
+    }
+    return NULL;
+}
+
+// real = 驱动返回的真实入口（可能为 NULL：扩展未启用）。返回交给 Zink 的指针。
+static void *ame_gpuBgWrap(ame_gpuBgFn *f, void *real) {
+    if (real == NULL || real == (void *)f->hook) return real;
+    *f->real = (PFN_zkQueueSubmitLike)real;
+    ame_gpuBgInstallObservers();
+    NSLog(@"[GPU-BG] %s -> background gate wrapper (real=%p)", f->name, real);
+    return (void *)f->hook;
+}
+
+// ============================================================================
 // Dummy pipeline 机制（修复 zink + Mesa 25.0.7 光影 SIGSEGV）
 // ============================================================================
 // 问题：
@@ -1381,6 +1517,13 @@ static VkZResult amethyst_vkCreateGraphicsPipelines(
 /// 拦截 vkGetDeviceProcAddr、vkCreateGraphicsPipelines、vkCmd* 请求，返回我们的 hook
 static void* amethyst_vkGetInstanceProcAddr(VkZInstance instance, const char* pName) {
     if (pName) {
+        // [GPU-BG] 队列提交入口换成后台闸门版
+        ame_gpuBgFn *gf = ame_gpuBgFind(pName);
+        if (gf) {
+            void *real = g_real_vkGetInstanceProcAddr ? g_real_vkGetInstanceProcAddr(instance, pName)
+                                                      : amethyst_orig_dlsym(RTLD_DEFAULT, pName);
+            return ame_gpuBgWrap(gf, real);
+        }
         if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
             if (!g_real_vkGetDeviceProcAddr && g_real_vkGetInstanceProcAddr) {
                 g_real_vkGetDeviceProcAddr = (PFN_zkGetDeviceProcAddr)
@@ -1466,6 +1609,13 @@ static void* amethyst_vkGetInstanceProcAddr(VkZInstance instance, const char* pN
 /// 拦截 vkCreateGraphicsPipelines、vkCmd* 请求，返回我们的 hook
 static void* amethyst_vkGetDeviceProcAddr(VkZDevice device, const char* pName) {
     if (pName) {
+        // [GPU-BG] 队列提交入口换成后台闸门版（Zink 的设备函数表全部经此加载）
+        ame_gpuBgFn *gf = ame_gpuBgFind(pName);
+        if (gf) {
+            void *real = g_real_vkGetDeviceProcAddr ? g_real_vkGetDeviceProcAddr(device, pName)
+                                                    : amethyst_orig_dlsym(RTLD_DEFAULT, pName);
+            return ame_gpuBgWrap(gf, real);
+        }
         if (strcmp(pName, "vkCreateGraphicsPipelines") == 0) {
             if (!g_real_vkCreateGraphicsPipelines && g_real_vkGetDeviceProcAddr) {
                 g_real_vkCreateGraphicsPipelines = (PFN_zkCreateGraphicsPipelines)
